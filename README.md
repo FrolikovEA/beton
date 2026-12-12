@@ -135,6 +135,7 @@ The interface is in Russian. It is plain Python standard library and a static pa
 - [Engineering journal](docs/beton/AMD_RDNA4_JOURNAL.ru.md) (Russian): every experiment, including the rejected ones, with numbers.
 - [Benchmark tools](tools/rdna_bench/) for the dense kernels and the VRAM ceiling.
 - [Upstream Strata README](README.strata.md).
+- [Model card on Hugging Face](https://huggingface.co/Frolikov/beton-Qwen3.8-Flash-Next-RX9060XT) (no weights).
 
 ## Credits and licences
 

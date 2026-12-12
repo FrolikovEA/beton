@@ -135,6 +135,7 @@ $env:STRATA_HIP_ARCHS = "gfx1200"; .\terminal\tools\hip\build_windows.bat
 - [Инженерный журнал](docs/beton/AMD_RDNA4_JOURNAL.ru.md): все эксперименты, включая отвергнутые, с цифрами.
 - [Бенчмарки](tools/rdna_bench/) плотных ядер и потолка видеопамяти.
 - [README исходного Strata](README.strata.md).
+- [Карточка на Hugging Face](https://huggingface.co/Frolikov/beton-Qwen3.8-Flash-Next-RX9060XT) (без весов).
 
 ## Благодарности и лицензии
 
