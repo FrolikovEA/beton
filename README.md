@@ -1,253 +1,143 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+<p align="center"><img src="beton-ui/static/logo.svg" width="72" alt="beton logo"></p>
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+<h1 align="center">beton</h1>
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+<p align="center"><b>A 125B-parameter model on a 16 GB Radeon: ≈82 tok/s on an RX 9060 XT under Windows 11.</b></p>
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+<p align="center">English · <a href="README.ru.md">Русский</a></p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+beton is a fork of [Strata](https://github.com/niko1221/strata) 0.1.78, tuned for one machine: AMD RDNA4 (RX 9060 XT, gfx1200) with a Zen 5 CPU. It runs [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), a mixture-of-experts model with 125B parameters (6B active per token) plus a 51B n-gram embedding.
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/beton/media/results-en-dark.svg">
+  <img src="docs/beton/media/results-en-light.svg" alt="Prompt processing 757 to about 1,085 tok/s; generation about 68 to about 82 tok/s (not a controlled comparison); prompt cache reuse 49% to 81%.">
+</picture>
 
-## Models
+## Results
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+| What | Strata 0.1.78 on this PC | beton | How it was compared |
+|---|---:|---:|---|
+| Prompt processing, 8.5K tokens | 757 tok/s | **≈1,085 tok/s** (+43%) | same PC, same prompt |
+| Generation | ≈68 tok/s (63–71) | **≈82 tok/s** | \* not a controlled A/B |
+| Prompt tokens served from cache, agent session | 49% | **81%** | a cache size setting, two different real sessions |
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+\* The baseline is 9 answers of 512 tokens (2026-12-10). The beton figure is 9 answers of 1,024 tokens (2026-12-12). Both use the DFlash2 speculative drafter. The controlled steps are below.
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+Strata does the heavy lifting of fitting a model this size onto a 16 GB card: the unmodified baseline already ran it at ≈68 tok/s. The list below is what beton adds.
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+## Controlled measurements
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+Three interleaved pairs of runs through the server, 3 requests × 1,024 tokens each, unless noted.
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+| Change | Before → after | Output |
+|---|---|---|
+| Three gfx12 decode switches on for Windows (`HIP_FAST_DEC`, `ADAPT_FETCH`, drafter WMMA attention) | 72.8 → 76.0 tok/s (**+4.4%**) | not bit-exact |
+| Transposed gated-residual butterfly, 24 adaptive swaps per round, pinning retry | 73.7 → 77.8 tok/s (**+5.6%**) | kernel bit-exact, full run not compared |
+| FP16 recurrent (GDN) state | 78.7 → 80.7 tok/s (**+2.5%**) | **lossy**, on by default |
+| New IQ4_XS dense kernel and per-format unroll table | 32.52 → 31.99 ms per window (**−1.6%**) | bit-exact |
+| One-batch CPU pool call for the `Q2_0` down projection | 32.35 → 31.89 ms per window (**−1.4%**) | bit-exact |
+| Drafter GEMM variant table for cards with ≤16 WGP | 32.24 → 31.98 ms per window (**−0.8%**) | bit-exact |
 
-</details>
+Do not add these percentages together: they were measured on different days against different bases, and the same binary drifts by about 3% between days.
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+In microbenchmarks the new unroll table cut a `Q6_K` projection from 61 to 43.7 µs (−28%) and an `IQ4_XS` one from 57.5 to 49.7 µs (−14%).
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+## What changed
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+**Already in Strata as opt-in, now on by default for this card after measuring it**
 
-</details>
+- Matrix-core (WMMA) prompt attention on Windows. Upstream leaves it off there because it had only been measured on Linux; `STRATA_HIP_WMMA=1` enables it upstream. This is the +43% on prompts.
+- `HIP_FAST_DEC` and `ADAPT_FETCH` on discrete gfx12 cards with 16 GiB or less.
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+**New in beton**
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+- WMMA attention for the DFlash2 drafter on gfx12, a Q4 GEMM variant table for small cards, and an FP16 KV ring (−40 MiB VRAM).
+- A new dense `IQ4_XS` kernel for gfx12 and fixed unroll factors for the other formats.
+- Faster hyper-connection reads: transposed butterfly and a split 8-bit layout applied at load time.
+- FP16 GDN state.
+- One-batch CPU expert pool call, a smaller adaptive-tier swap budget on Windows, and a retry for partial memory pinning.
+- AMD only: CUDA-only code was removed. CUDA builds stop with an error.
+- [Beton UI](beton-ui/): a small web interface to load, unload, chat and watch the machine.
 
-The number in the name is the RAM the pack is made for.
+The model files are not modified. Weight re-layouts happen in memory at load.
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+## Quality
 
-</details>
+| Change | Check against the previous output |
+|---|---|
+| Dense kernels, hyper-connection kernels, CPU pool, drafter table and ring | bit-exact |
+| FP16 GDN state (`STRATA_GDN_H16=0` turns it off) | 95.92% top-1 agreement with FP32, KL 0.0147 over 4,995 positions |
+| WMMA prompt attention (`STRATA_HIP_WMMA=0`), fast decode switches | low bits differ; no KL figure recorded |
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+No task benchmarks (code, reasoning) were run for the lossy changes.
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+## What did not work
 
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
+- Splitting single-token CPU experts across threads: 16–58% slower.
+- A GPU layout for `Q2_0` written for AMD: 0.67–0.77× the speed.
+- Prefetching into L3: slower overall, it took RAM bandwidth away from PCIe.
+- Drafter confidence 0.5 or 0.7 instead of 0.35: 71.8 and 69.5 against 74.1 tok/s.
+- 4-bit hyper-connection up rows: KL 0.13.
 
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
+## Where the limit is now
 
-</details>
+- The CPU expert pool is bound by DDR5-4800 memory bandwidth (≈43–46 GB/s).
+- The dense GPU kernels already read at 265–308 GB/s of a measured ≈318 GB/s ceiling.
 
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
+## Test machine
 
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+| | |
+|---|---|
+| GPU | Radeon RX 9060 XT 16 GB (gfx1200), PCIe 5.0 x16 |
+| CPU | Ryzen 9 9900X (Zen 5, 12 cores) |
+| RAM | 64 GB DDR5-4800 |
+| OS, toolchain | Windows 11, ROCm 10.2.0a20260930 |
+| Model | [ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) `IQ2_XS`, 68 GB on disk |
 
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
+## Build and run
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+You need Windows 11, the AMD driver, Python 3.10+, Git, Visual Studio Build Tools with the C++ workload, about 7 GB for the ROCm toolchain and 68 GB for the model.
 
-</details>
+These steps follow the code but have not been re-tested from a fresh clone.
 
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.29-windows-x64-setup.exe` · `Strata-0.2.29-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
-```
-
-**Windows PowerShell**
+Build the engine:
 
 ```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+$env:STRATA_HIP_ARCHS = "gfx1200"; .\terminal\tools\hip\build_windows.bat
 ```
 
-On Windows, open a new terminal afterwards. Then:
+Install it with the model and the drafter (this downloads the model):
 
-```sh
-strata launch
+```powershell
+.\START-HERE.bat --family qwen --model IQ2_XS --drafter dflash2 --prebuilt "$PWD\dist" --yes --no-start
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+Start the interface and press "Запустить модель" (start the model):
 
-</details>
+```powershell
+.\beton-ui\start-ui.bat
+```
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+For long agent sessions with 64 GB of RAM, add `"--conversation-cache-mib", "3072"` to `args` in `terminal\strata-iq2_xs.json`.
 
-<a id="build-from-source"></a>
+Do not run `strata generate` on this card: on the test machine it crashed the driver and then Windows. Use the server.
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+Do not run `UPDATE.bat`: this fork removes files that upstream still changes.
 
-<a id="what-you-need"></a>
+## Beton UI
 
-## Hardware
+![Beton UI](docs/beton/media/ui.png)
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+The interface is in Russian. It is plain Python standard library and a static page.
 
-<a id="using-it"></a>
+## Details
 
-## Tools
+- [Engineering journal](docs/beton/AMD_RDNA4_JOURNAL.ru.md) (Russian): every experiment, including the rejected ones, with numbers.
+- [Benchmark tools](tools/rdna_bench/) for the dense kernels and the VRAM ceiling.
+- [Upstream Strata README](README.strata.md).
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+## Credits and licences
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+- The engine is [Strata](https://github.com/niko1221/strata) by Niko1221 and contributors, under the [MIT licence](LICENSE). Third-party notices stay in their folders.
+- The model is [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by Qwen, under the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE). Its weights are not part of this repository.
+- The GGUF quantization is by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab).

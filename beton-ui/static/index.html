@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Beton — локальная модель</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside>
+    <h1><img src="/logo.svg" alt="" width="34" height="34">Beton</h1>
+
+    <div class="status" id="status" data-state="stopped">
+      <span class="dot"></span>
+      <div>
+        <div id="stateText">Проверяю…</div>
+        <div id="stateSub" class="muted"></div>
+      </div>
+    </div>
+
+    <label for="profile">Профиль запуска</label>
+    <select id="profile"></select>
+    <dl id="info"></dl>
+
+    <div class="buttons">
+      <button id="start" class="primary" disabled>Запустить модель</button>
+      <button id="stop" disabled>Выгрузить</button>
+    </div>
+    <p id="message" role="status"></p>
+
+    <details id="logsBox">
+      <summary>Журнал</summary>
+      <pre id="logs"></pre>
+    </details>
+
+    <a id="strataLink" target="_blank" rel="noopener" hidden>Родной интерфейс Strata ↗</a>
+  </aside>
+
+  <main>
+    <details id="monitorBox" open>
+      <summary>Система <span id="gpuName" class="muted"></span></summary>
+      <div id="tiles"></div>
+    </details>
+    <div id="chat"><p class="empty" id="empty">Запустите модель и напишите сообщение.</p></div>
+    <form id="composer">
+      <textarea id="input" rows="3" aria-label="Сообщение"
+                placeholder="Сообщение… Enter — отправить, Shift+Enter — новая строка"></textarea>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="think" checked> Рассуждения</label>
+        <button type="button" id="clear">Новый чат</button>
+        <button type="submit" id="send" class="primary" disabled>Отправить</button>
+      </div>
+    </form>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

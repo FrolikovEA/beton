@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" role="img" aria-label="Чтение промпта: 757 → ≈1 085 (один ПК, один промпт); Генерация: ≈68 → ≈82 (разные дни и длина ответов*); Кэш промпта: 49% → 81% (размер кэша, две разные сессии)">
+<rect x="0.5" y="0.5" width="899" height="329" rx="10" fill="#191919" stroke="#303030"/>
+<text x="150.0" y="34" fill="#efefef" font-size="17" font-weight="600" text-anchor="middle">Чтение промпта</text>
+<text x="150.0" y="55" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="middle">ток/с, промпт 8,5K токенов</text>
+<path d="M76.0,262 V161.3 Q76.0,157.3 80.0,157.3 H136.0 Q140.0,157.3 140.0,161.3 V262 Z" fill="#1757ac"/>
+<text x="108.0" y="149.3" fill="#efefef" font-size="16" font-weight="400" text-anchor="middle">757</text>
+<text x="108.0" y="282" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">Strata 0.1.78</text>
+<path d="M160.0,262 V116.0 Q160.0,112.0 164.0,112.0 H220.0 Q224.0,112.0 224.0,116.0 V262 Z" fill="#6aabf1"/>
+<text x="192.0" y="104.0" fill="#efefef" font-size="16" font-weight="600" text-anchor="middle">≈1 085</text>
+<text x="192.0" y="282" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">beton</text>
+<line x1="60.0" x2="240.0" y1="262" y2="262" stroke="#474747"/>
+<text x="150.0" y="310" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">один ПК, один промпт</text>
+<text x="450.0" y="34" fill="#efefef" font-size="17" font-weight="600" text-anchor="middle">Генерация</text>
+<text x="450.0" y="55" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="middle">ток/с</text>
+<path d="M376.0,262 V141.6 Q376.0,137.6 380.0,137.6 H436.0 Q440.0,137.6 440.0,141.6 V262 Z" fill="#1757ac"/>
+<text x="408.0" y="129.6" fill="#efefef" font-size="16" font-weight="400" text-anchor="middle">≈68</text>
+<text x="408.0" y="282" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">Strata 0.1.78</text>
+<path d="M460.0,262 V116.0 Q460.0,112.0 464.0,112.0 H520.0 Q524.0,112.0 524.0,116.0 V262 Z" fill="#6aabf1"/>
+<text x="492.0" y="104.0" fill="#efefef" font-size="16" font-weight="600" text-anchor="middle">≈82</text>
+<text x="492.0" y="282" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">beton</text>
+<line x1="360.0" x2="540.0" y1="262" y2="262" stroke="#474747"/>
+<text x="450.0" y="310" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">разные дни и длина ответов*</text>
+<text x="750.0" y="34" fill="#efefef" font-size="17" font-weight="600" text-anchor="middle">Кэш промпта</text>
+<text x="750.0" y="55" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="middle">% токенов из кэша, сессия агента</text>
+<path d="M676.0,262 V175.3 Q676.0,171.3 680.0,171.3 H736.0 Q740.0,171.3 740.0,175.3 V262 Z" fill="#1757ac"/>
+<text x="708.0" y="163.3" fill="#efefef" font-size="16" font-weight="400" text-anchor="middle">49%</text>
+<text x="708.0" y="282" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">авто</text>
+<path d="M760.0,262 V116.0 Q760.0,112.0 764.0,112.0 H820.0 Q824.0,112.0 824.0,116.0 V262 Z" fill="#6aabf1"/>
+<text x="792.0" y="104.0" fill="#efefef" font-size="16" font-weight="600" text-anchor="middle">81%</text>
+<text x="792.0" y="282" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">3 ГиБ</text>
+<line x1="660.0" x2="840.0" y1="262" y2="262" stroke="#474747"/>
+<text x="750.0" y="310" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">размер кэша, две разные сессии</text>
+</svg>

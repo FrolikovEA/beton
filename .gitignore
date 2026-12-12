@@ -127,3 +127,10 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# beton: local benchmark output and machine-specific files
+/AMD_RDNA4_PLAN.md
+/ab-results.txt
+/ab-text/
+/terminal/*.json.pre-*
+/beton-ui/logs/
