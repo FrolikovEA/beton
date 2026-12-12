@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Beton — локальная модель</title>
+  <title>Beton — local model</title>
   <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -14,42 +14,42 @@
     <div class="status" id="status" data-state="stopped">
       <span class="dot"></span>
       <div>
-        <div id="stateText">Проверяю…</div>
+        <div id="stateText">Checking…</div>
         <div id="stateSub" class="muted"></div>
       </div>
     </div>
 
-    <label for="profile">Профиль запуска</label>
+    <label for="profile">Launch profile</label>
     <select id="profile"></select>
     <dl id="info"></dl>
 
     <div class="buttons">
-      <button id="start" class="primary" disabled>Запустить модель</button>
-      <button id="stop" disabled>Выгрузить</button>
+      <button id="start" class="primary" disabled>Start model</button>
+      <button id="stop" disabled>Unload</button>
     </div>
     <p id="message" role="status"></p>
 
     <details id="logsBox">
-      <summary>Журнал</summary>
+      <summary>Log</summary>
       <pre id="logs"></pre>
     </details>
 
-    <a id="strataLink" target="_blank" rel="noopener" hidden>Родной интерфейс Strata ↗</a>
+    <a id="strataLink" target="_blank" rel="noopener" hidden>Strata native UI ↗</a>
   </aside>
 
   <main>
     <details id="monitorBox" open>
-      <summary>Система <span id="gpuName" class="muted"></span></summary>
+      <summary>System <span id="gpuName" class="muted"></span></summary>
       <div id="tiles"></div>
     </details>
-    <div id="chat"><p class="empty" id="empty">Запустите модель и напишите сообщение.</p></div>
+    <div id="chat"><p class="empty" id="empty">Start the model and write a message.</p></div>
     <form id="composer">
-      <textarea id="input" rows="3" aria-label="Сообщение"
-                placeholder="Сообщение… Enter — отправить, Shift+Enter — новая строка"></textarea>
+      <textarea id="input" rows="3" aria-label="Message"
+                placeholder="Message… Enter — send, Shift+Enter — new line"></textarea>
       <div class="row">
-        <label class="check"><input type="checkbox" id="think" checked> Рассуждения</label>
-        <button type="button" id="clear">Новый чат</button>
-        <button type="submit" id="send" class="primary" disabled>Отправить</button>
+        <label class="check"><input type="checkbox" id="think" checked> Reasoning</label>
+        <button type="button" id="clear">New chat</button>
+        <button type="submit" id="send" class="primary" disabled>Send</button>
       </div>
     </form>
   </main>

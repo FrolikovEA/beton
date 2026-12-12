@@ -1,8 +1,8 @@
-"""Показания системы для панели мониторинга.
+"""System readings for the monitoring panel.
 
-Видеокарта читается кодом самой Strata (serve/telemetry.py, на Windows с AMD это
-драйверная библиотека ADL), процессор, память и диск — через psutil из её .venv.
-Замер делается только когда страница его просит: без открытой панели нагрузки нет.
+The GPU is read by Strata's own code (serve/telemetry.py; on Windows with AMD this is the
+ADL driver library). CPU, memory and disk are read through psutil from its .venv.
+Measurement is done only when the page asks for it: without an open panel there is no load.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class SystemMonitor:
         self.disk_prev = None
         self.cpu_prev = None
         if psutil:
-            self._cpu()                            # точка отсчёта для первого замера
+            self._cpu()                            # reference point for the first measurement
 
     def _gpu_reader(self):
         if not self.gpu_tried:
@@ -41,13 +41,13 @@ class SystemMonitor:
 
                 reader = telemetry.monitor_reader(0, True)
                 self.gpu = reader if reader.ok() else None
-            except Exception as e:                  # датчики не должны ронять интерфейс
-                print(f"Датчики видеокарты недоступны: {e}", flush=True)
+            except Exception as e:                  # sensors must not crash the interface
+                print(f"GPU sensors unavailable: {e}", flush=True)
         return self.gpu
 
     def _cpu(self):
-        """Загрузка процессора с прошлого замера, %. psutil.cpu_percent не годится: он помнит прошлый
-        вызов отдельно для каждого потока, а каждый запрос обслуживает новый поток и получал бы 0."""
+        """CPU load since the last measurement, %. psutil.cpu_percent is not suitable: it remembers the
+        previous call separately for each thread, and each request is served by a new thread, so it would return 0."""
         t = psutil.cpu_times()
         busy, total = t.user + t.system, t.user + t.system + t.idle
         prev, self.cpu_prev = self.cpu_prev, (busy, total)
@@ -56,7 +56,7 @@ class SystemMonitor:
         return 100 * (busy - prev[0]) / (total - prev[1])
 
     def _disk(self):
-        """(чтение, запись) МБ/с с прошлого замера."""
+        """(read, write) MB/s since the last measurement."""
         counters = psutil.disk_io_counters()
         if counters is None:
             return None, None
@@ -68,7 +68,7 @@ class SystemMonitor:
         return (counters.read_bytes - prev[1]) / dt / 2**20, (counters.write_bytes - prev[2]) / dt / 2**20
 
     def _engine_ram(self):
-        """Память процессов движка — сколько RAM занимает сама модель."""
+        """Memory of the engine processes — how much RAM the model itself occupies."""
         total = 0
         for p in psutil.process_iter(["name", "memory_info"]):
             if (p.info["name"] or "").lower() in ENGINE_NAMES and p.info["memory_info"]:
@@ -77,7 +77,7 @@ class SystemMonitor:
 
     def sample(self) -> dict:
         with self.lock:
-            if time.monotonic() - self.at < 0.8:    # несколько вкладок — один замер
+            if time.monotonic() - self.at < 0.8:    # several tabs — one measurement
                 return self.last
             out: dict = {}
             gpu = self._gpu_reader()

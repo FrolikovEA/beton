@@ -1,22 +1,22 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const messages = [];          // история чата для модели
+const messages = [];          // chat history for the model
 let profiles = [];
 let status = { state: "offline" };
-let aborter = null;           // идёт ответ модели
-let pending = false;          // идёт запуск или выгрузка
+let aborter = null;           // a model answer is in progress
+let pending = false;          // a start or unload is in progress
 
 const STATES = {
-  stopped: "Модель не запущена",
-  starting: "Загружается…",
-  loading: "Загружается…",
-  ready: "Модель работает",
-  unloaded: "Модель выгружена",
-  stopping: "Выгружается…",
-  error: "Ошибка запуска",
-  port_busy: "Порт занят",
-  offline: "Интерфейс не отвечает",
+  stopped: "Model is not running",
+  starting: "Loading…",
+  loading: "Loading…",
+  ready: "Model is running",
+  unloaded: "Model unloaded",
+  stopping: "Unloading…",
+  error: "Startup error",
+  port_busy: "Port is busy",
+  offline: "Interface is not responding",
 };
 
 async function api(path, body) {
@@ -32,34 +32,34 @@ function say(text, isError) {
   $("message").classList.toggle("error", !!isError);
 }
 
-// ---------------------------------------------------------------- состояние модели
+// ---------------------------------------------------------------- model state
 
 function render() {
   const s = status.state;
   $("status").dataset.state = s;
   $("stateText").textContent = STATES[s] || s;
   const sub = {
-    starting: `прошло ${status.elapsed ?? 0} с`,
-    loading: `прошло ${status.elapsed ?? 0} с`,
-    ready: status.busy ? `отвечает${status.tps ? ` · ${status.tps} ток/с` : ""}` : "ждёт запросов",
-    unloaded: "сервер работает, память свободна",
+    starting: `${status.elapsed ?? 0} s elapsed`,
+    loading: `${status.elapsed ?? 0} s elapsed`,
+    ready: status.busy ? `generating${status.tps ? ` · ${status.tps} tok/s` : ""}` : "waiting for requests",
+    unloaded: "server running, memory is free",
     error: status.error || "",
-    port_busy: `порт ${status.port} занят другой программой`,
+    port_busy: `port ${status.port} is occupied by another program`,
   }[s] || "";
-  $("stateSub").textContent = s === "ready" && !status.owned ? `${sub} · запущена не отсюда` : sub;
+  $("stateSub").textContent = s === "ready" && !status.owned ? `${sub} · started elsewhere` : sub;
 
   const canStart = ["stopped", "unloaded", "error"].includes(s);
   const canStop = s === "ready" || (status.owned && ["starting", "loading", "unloaded"].includes(s));
   $("start").disabled = pending || !canStart;
   $("stop").disabled = pending || !canStop;
-  $("stop").textContent = s === "starting" ? "Отменить загрузку" : "Выгрузить";
+  $("stop").textContent = s === "starting" ? "Cancel loading" : "Unload";
   $("profile").disabled = status.owned || pending;
   if (status.owned) $("profile").value = status.profile;
 
   $("send").disabled = !aborter && !["ready", "unloaded"].includes(s);
 
   $("empty").textContent = ["ready", "unloaded"].includes(s)
-    ? "Напишите сообщение." : "Запустите модель и напишите сообщение.";
+    ? "Write a message." : "Start the model and write a message.";
 
   const link = $("strataLink");
   link.hidden = !["ready", "unloaded", "loading"].includes(s);
@@ -71,8 +71,8 @@ function renderInfo() {
   const info = $("info");
   info.replaceChildren();
   if (!p) return;
-  const rows = [["Модель", p.model], ["Контекст", p.context], ["KV", p.kv], ["Веса", p.weights], ["Порт", p.port]];
-  if (p.missing.length) rows.push(["Нет файлов", p.missing.join(", ")]);
+  const rows = [["Model", p.model], ["Context", p.context], ["KV", p.kv], ["Weights", p.weights], ["Port", p.port]];
+  if (p.missing.length) rows.push(["Missing files", p.missing.join(", ")]);
   for (const [name, value] of rows) {
     if (!value) continue;
     const dt = document.createElement("dt");
@@ -91,7 +91,7 @@ async function refresh() {
   } catch {
     status = { state: "offline" };
   }
-  // «Запускаю модель» после загрузки уже неверно
+  // the "Starting the model" message is outdated after loading
   if (status.state === "ready" && ["starting", "loading"].includes(before)) say("");
   render();
   if ($("logsBox").open && status.state !== "offline") {
@@ -99,8 +99,8 @@ async function refresh() {
     if (logs) {
       const box = $("logs");
       const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
-      box.textContent = [logs.server && `— сервер —\n${logs.server}`, logs.engine && `— движок —\n${logs.engine}`]
-        .filter(Boolean).join("\n\n") || "Пока пусто.";
+      box.textContent = [logs.server && `— server —\n${logs.server}`, logs.engine && `— engine —\n${logs.engine}`]
+        .filter(Boolean).join("\n\n") || "Empty so far.";
       if (atEnd) box.scrollTop = box.scrollHeight;
     }
   }
@@ -119,7 +119,7 @@ async function control(path, body) {
   try {
     say((await api(path, body)).message);
   } catch (e) {
-    if (e.data?.can_force && confirm("Модель сейчас отвечает. Прервать ответ и выгрузить?")) {
+    if (e.data?.can_force && confirm("The model is currently responding. Interrupt the response and unload?")) {
       await control(path, { ...body, force: true });
       return;
     }
@@ -133,9 +133,9 @@ $("start").onclick = () => control("/api/start", { profile: $("profile").value }
 $("stop").onclick = () => control("/api/stop", { profile: $("profile").value });
 $("profile").onchange = () => { say(""); renderInfo(); refresh(); };
 
-// ---------------------------------------------------------------- чат
+// ---------------------------------------------------------------- chat
 
-// ``` превращается в блок кода; всё вставляется только как текст
+// ``` turns into a code block; everything is inserted as plain text only
 function fill(node, text) {
   node.replaceChildren(...text.split("```").map((part, i) => {
     if (i % 2 === 0) return document.createTextNode(part);
@@ -153,7 +153,7 @@ function bubble(role) {
   think.className = "think";
   think.hidden = true;
   const summary = document.createElement("summary");
-  summary.textContent = "Рассуждения";
+  summary.textContent = "Reasoning";
   const thought = document.createElement("div");
   think.append(summary, thought);
   const body = document.createElement("div");
@@ -166,10 +166,10 @@ function bubble(role) {
 
 async function answer() {
   const view = bubble("assistant");
-  view.meta.textContent = "Читаю запрос…";
+  view.meta.textContent = "Reading request…";
   let text = "", thought = "", first = 0, tokens = 0;
   aborter = new AbortController();
-  $("send").textContent = "Стоп";
+  $("send").textContent = "Stop";
   $("send").disabled = false;
 
   const show = () => {
@@ -186,7 +186,7 @@ async function answer() {
     const raw = line.slice(5).trim();
     if (raw === "[DONE]") return;
     const event = JSON.parse(raw);
-    if (event.error) throw new Error(event.error.message || "Ошибка модели");
+    if (event.error) throw new Error(event.error.message || "Model error");
     if (event.usage) tokens = event.usage.completion_tokens;
     const delta = event.choices?.[0]?.delta;
     if (!delta?.content && !delta?.reasoning_content) return;
@@ -224,16 +224,16 @@ async function answer() {
     }
     const seconds = (performance.now() - first) / 1000;
     view.meta.textContent = first && tokens && seconds > 0.2
-      ? `${tokens} ток. · ${(tokens / seconds).toFixed(1)} ток/с` : "";
+      ? `${tokens} tok. · ${(tokens / seconds).toFixed(1)} tok/s` : "";
   } catch (e) {
-    view.meta.textContent = e.name === "AbortError" ? "Остановлено" : e.message;
+    view.meta.textContent = e.name === "AbortError" ? "Stopped" : e.message;
     view.meta.classList.toggle("error", e.name !== "AbortError");
   }
 
   if (text) messages.push({ role: "assistant", content: text });
-  else messages.pop();          // без ответа вопрос в историю не идёт
+  else messages.pop();          // without an answer the question does not go into history
   aborter = null;
-  $("send").textContent = "Отправить";
+  $("send").textContent = "Send";
   render();
 }
 
@@ -261,7 +261,7 @@ $("input").onkeydown = (event) => {
 
 $("clear").onclick = () => {
   aborter?.abort();
-  // после обрыва answer() сам уберёт незавершённый вопрос; чистим следом
+  // after the abort, answer() removes the unfinished question itself; clean up after it
   setTimeout(() => {
     messages.length = 0;
     $("chat").replaceChildren($("empty"));
@@ -269,50 +269,50 @@ $("clear").onclick = () => {
   });
 };
 
-// ---------------------------------------------------------------- мониторинг
+// ---------------------------------------------------------------- monitoring
 
-const WINDOW = 120;          // сколько секунд истории на графиках
-const PHASES = { reading: "читает запрос", thinking: "рассуждает", answering: "отвечает" };
+const WINDOW = 120;          // seconds of history on the charts
+const PHASES = { reading: "reading request", thinking: "thinking", answering: "answering" };
 const gb = (bytes) => (bytes == null ? null : bytes / 2 ** 30);
 const num = (v, digits = 0) => (v == null ? "—" : v.toFixed(digits));
 const join = (...parts) => parts.filter(Boolean).join(" · ");
 let system = {};
 
-// max: верх шкалы графика; без него шкала подстраивается под историю
+// max: top of the chart scale; without it the scale adapts to the history
 const TILES = [
   {
-    label: "Скорость", unit: "ток/с",
+    label: "Speed", unit: "tok/s",
     read: () => (status.busy ? status.tps : status.state === "ready" ? 0 : null),
-    sub: () => join(status.busy ? PHASES[status.phase] || "отвечает" : "простой",
-                    status.queued && `в очереди ${status.queued}`),
+    sub: () => join(status.busy ? PHASES[status.phase] || "generating" : "idle",
+                    status.queued && `queued ${status.queued}`),
   },
   {
-    label: "Видеокарта", unit: "%", max: () => 100,
+    label: "GPU", unit: "%", max: () => 100,
     read: (s) => s.gpu,
-    sub: (s) => join(s.temp != null && `${num(s.temp)} °C`, s.power != null && `${num(s.power)} Вт`,
-                     s.temp >= 85 && "⚠ горячо"),
+    sub: (s) => join(s.temp != null && `${num(s.temp)} °C`, s.power != null && `${num(s.power)} W`,
+                     s.temp >= 85 && "⚠ hot"),
   },
   {
-    label: "Видеопамять", unit: "ГБ", digits: 1, max: (s) => gb(s.vram_total),
+    label: "VRAM", unit: "GB", digits: 1, max: (s) => gb(s.vram_total),
     read: (s) => gb(s.vram_used),
-    sub: (s) => (s.vram_total ? `из ${num(gb(s.vram_total), 1)} ГБ` : ""),
+    sub: (s) => (s.vram_total ? `of ${num(gb(s.vram_total), 1)} GB` : ""),
   },
   {
-    label: "Процессор", unit: "%", max: () => 100,
+    label: "CPU", unit: "%", max: () => 100,
     read: (s) => s.cpu,
-    sub: (s) => (s.threads ? `потоков: ${s.threads}` : ""),
+    sub: (s) => (s.threads ? `threads: ${s.threads}` : ""),
   },
   {
-    label: "Память", unit: "ГБ", digits: 1, max: (s) => gb(s.ram_total),
+    label: "RAM", unit: "GB", digits: 1, max: (s) => gb(s.ram_total),
     read: (s) => gb(s.ram_used),
-    sub: (s) => (s.ram_total ? join(`из ${num(gb(s.ram_total))} ГБ`,
-                                    s.model_ram && `модель ${num(gb(s.model_ram))}`,
-                                    s.ram_used / s.ram_total > 0.93 && "⚠ почти полна") : ""),
+    sub: (s) => (s.ram_total ? join(`of ${num(gb(s.ram_total))} GB`,
+                                    s.model_ram && `model ${num(gb(s.model_ram))}`,
+                                    s.ram_used / s.ram_total > 0.93 && "⚠ almost full") : ""),
   },
   {
-    label: "Диск, чтение", unit: "МБ/с",
+    label: "Disk read", unit: "MB/s",
     read: (s) => s.disk_read,
-    sub: (s) => (s.disk_write != null ? `запись ${num(s.disk_write)} МБ/с` : ""),
+    sub: (s) => (s.disk_write != null ? `write ${num(s.disk_write)} MB/s` : ""),
   },
 ];
 
@@ -341,7 +341,7 @@ function drawTile(tile) {
   const { node, history, digits = 0 } = tile;
   const known = history.filter((v) => v != null);
   const top = tile.max?.(system) || Math.max(10, ...known) * 1.1;
-  const first = WINDOW - history.length;       // свежие значения прижаты к правому краю
+  const first = WINDOW - history.length;       // fresh values are pinned to the right edge
   let line = "", area = "", run = [];
   const flush = () => {
     if (run.length) {
@@ -364,14 +364,14 @@ function drawTile(tile) {
   const at = tile.hover == null ? null : history[tile.hover - first];
   node.querySelector(".sub").textContent = at == null
     ? tile.sub(system)
-    : `${WINDOW - 1 - tile.hover} с назад: ${num(at, digits)} ${tile.unit}`;
+    : `${WINDOW - 1 - tile.hover} s ago: ${num(at, digits)} ${tile.unit}`;
   const cross = node.querySelector(".cross");
   cross.style.display = at == null ? "none" : "";
   cross.setAttribute("x1", tile.hover ?? 0);
   cross.setAttribute("x2", tile.hover ?? 0);
   node.querySelector("svg").setAttribute("aria-label", known.length
-    ? `${tile.label}: сейчас ${num(now, digits)} ${tile.unit}, за две минуты от ${num(Math.min(...known), digits)} до ${num(Math.max(...known), digits)}`
-    : `${tile.label}: нет данных`);
+    ? `${tile.label}: now ${num(now, digits)} ${tile.unit}, over two minutes from ${num(Math.min(...known), digits)} to ${num(Math.max(...known), digits)}`
+    : `${tile.label}: no data`);
 }
 
 async function pollSystem() {
@@ -390,7 +390,7 @@ async function pollSystem() {
 $("monitorBox").open = localStorage.getItem("monitor") !== "closed";
 $("monitorBox").ontoggle = () => localStorage.setItem("monitor", $("monitorBox").open ? "open" : "closed");
 
-// ---------------------------------------------------------------- старт
+// ---------------------------------------------------------------- start
 
 (async () => {
   try {

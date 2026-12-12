@@ -2,11 +2,23 @@
 
 <h1 align="center">beton</h1>
 
-<p align="center"><b>A 125B-parameter model on a 16 GB Radeon: ≈82 tok/s on an RX 9060 XT under Windows 11.</b></p>
+<p align="center"><b>An LLM inference engine for AMD Radeon GPUs.</b></p>
+
+<p align="center">Measured so far: a 125B-parameter model on a 16 GB card at ≈82 tok/s (RX 9060 XT, Windows 11).</p>
 
 <p align="center">English · <a href="README.ru.md">Русский</a></p>
 
-beton is a fork of [Strata](https://github.com/niko1221/strata) (release 0.2.29, engine 0.1.78), tuned for one machine: AMD RDNA4 (RX 9060 XT, gfx1200) with a Zen 5 CPU. It runs [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), a mixture-of-experts model with 125B parameters (6B active per token) plus a 51B n-gram embedding.
+beton is a fork of [Strata](https://github.com/niko1221/strata) (release 0.2.29, engine 0.1.78) for AMD GPUs only: it builds with ROCm/HIP, and the CUDA code is removed. The model measured here is [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), a mixture-of-experts model with 125B parameters (6B active per token) plus a 51B n-gram embedding.
+
+## Supported GPUs
+
+| AMD family | Build targets | Status in beton |
+|---|---|---|
+| RDNA4 | `gfx1200`, `gfx1201` | `gfx1200` built, run and measured; `gfx1201` not tested |
+| RDNA3 / 3.5 | `gfx1100`–`gfx1103`, `gfx1150`, `gfx1151` | inherited from Strata, not tested |
+| RDNA2 | `gfx1030`, `gfx1031` | inherited from Strata, not tested |
+
+The tuning work so far was done on one machine, an RDNA4 card with a Zen 5 CPU. All numbers below come from it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/beton/media/results-en-dark.svg">
@@ -21,7 +33,7 @@ beton is a fork of [Strata](https://github.com/niko1221/strata) (release 0.2.29,
 | Generation | ≈68 tok/s (63–71) | **≈82 tok/s** | \* not a controlled A/B |
 | Prompt tokens served from cache, agent session | 49% | **81%** | a cache size setting, two different real sessions |
 
-\* The baseline is 9 answers of 512 tokens (2026-12-10). The beton figure is 9 answers of 1,024 tokens (2026-12-12). Both use the DFlash2 speculative drafter. The baseline is also the downloaded release binary, while beton is built from source: with the three decode switches below turned off, the source build already did 72.8 tok/s. So not all of this gap comes from the changes listed here.
+\* The baseline is 9 answers of 512 tokens (2026-12-10). The beton figure is 9 answers of 1,024 tokens (2026-12-12). Both use the DFlash2 speculative drafter. The baseline is also the downloaded release binary, while beton is built from source: with the three decode switches below turned off, the source build already did 72.8 tok/s. So not all of this gap comes from the changes listed here. The RAM speed may also have differed between the two days: it was 4800 MT/s when the work started and 6400 MT/s on 2026-12-12.
 
 Strata does the heavy lifting of fitting a model this size onto a 16 GB card: the unmodified baseline already ran it at ≈68 tok/s. The list below is what beton adds.
 
@@ -44,7 +56,7 @@ In microbenchmarks the new unroll table cut a `Q6_K` projection from 61 to 43.7 
 
 ## What changed
 
-**Already in Strata as opt-in, now on by default for this card after measuring it**
+**Already in Strata as opt-in, now on by default after measuring it on RDNA4**
 
 - Matrix-core (WMMA) prompt attention on Windows. Upstream leaves it off there because it had only been measured on Linux; `STRATA_HIP_WMMA=1` enables it upstream. This is the +43% on prompts.
 - `HIP_FAST_DEC` and `ADAPT_FETCH` on discrete gfx12 cards with 16 GiB or less.
@@ -81,7 +93,7 @@ No task benchmarks (code, reasoning) were run for the lossy changes.
 
 ## Where the limit is now
 
-- The CPU expert pool is bound by DDR5-4800 memory bandwidth (≈43–46 GB/s).
+- The CPU expert pool is bound by system memory bandwidth (≈43–46 GB/s).
 - The dense GPU kernels already read at 265–308 GB/s of a measured ≈318 GB/s ceiling.
 
 ## Test machine
@@ -90,7 +102,7 @@ No task benchmarks (code, reasoning) were run for the lossy changes.
 |---|---|
 | GPU | Radeon RX 9060 XT 16 GB (gfx1200), PCIe 5.0 x16 |
 | CPU | Ryzen 9 9900X (Zen 5, 12 cores) |
-| RAM | 64 GB DDR5-4800 |
+| RAM | 64 GB DDR5 (2 × 32 GB), see the note on speed under Results |
 | OS, toolchain | Windows 11, ROCm 10.2.0a20260930 |
 | Model | [ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) `IQ2_XS`, 68 GB on disk |
 
@@ -100,7 +112,7 @@ You need Windows 11, the AMD driver, Python 3.10+, Git, Visual Studio Build Tool
 
 These steps follow the code but have not been re-tested from a fresh clone.
 
-Build the engine:
+Build the engine. Set the architecture of your card (`gfx1200` is the RX 9060 XT, the only one tried):
 
 ```powershell
 $env:STRATA_HIP_ARCHS = "gfx1200"; .\terminal\tools\hip\build_windows.bat
@@ -112,7 +124,7 @@ Install it with the model and the drafter (this downloads the model):
 .\START-HERE.bat --family qwen --model IQ2_XS --drafter dflash2 --prebuilt "$PWD\dist" --yes --no-start
 ```
 
-Start the interface and press "Запустить модель" (start the model):
+Start the interface and press **Start model**:
 
 ```powershell
 .\beton-ui\start-ui.bat
@@ -128,7 +140,7 @@ Do not run `UPDATE.bat`: this fork removes files that upstream still changes.
 
 ![Beton UI](docs/beton/media/ui.png)
 
-The interface is in Russian. It is plain Python standard library and a static page.
+It is plain Python standard library and a static page.
 
 ## Details
 

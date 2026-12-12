@@ -1,37 +1,37 @@
 # Beton UI
 
-Свой интерфейс к движку Strata: запуск модели, выгрузка, мониторинг системы, журнал и чат.
+Own interface to the Strata engine: start and unload the model, system monitoring, log and chat.
 
-## Запуск
+## Launch
 
-Двойной клик по `start-ui.bat` — откроется http://127.0.0.1:8770/.
+Double-click `start-ui.bat` — http://127.0.0.1:8770/ will open.
 
-- **Запустить модель** — стартует `strata/terminal/serve/server.py` с выбранным профилем (`strata*.json`).
-- **Выгрузить** — выгружает движок и останавливает сервер, VRAM и RAM освобождаются.
-  Если сервер запущен не отсюда (например `run-iq2_xs.bat`), выгружается только модель:
-  сам сервер продолжает работать и загрузит её снова при следующем запросе.
-- Закрытие окна консоли останавливает модель, запущенную из интерфейса.
+- **Start model** — starts `strata/terminal/serve/server.py` with the selected profile (`strata*.json`).
+- **Unload** — unloads the engine and stops the server; VRAM and RAM are freed.
+  If the server was started elsewhere (for example `run-iq2_xs.bat`), only the model is unloaded:
+  the server itself keeps running and will load it again on the next request.
+- Closing the console window stops the model started from the interface.
 
-## Мониторинг
+## Monitoring
 
-Панель «Система» над чатом: скорость и очередь запросов, загрузка, температура и мощность
-видеокарты, видеопамять, процессор, память (отдельно сколько занимает модель) и диск.
-На графиках последние две минуты, по наведению — значение в прошлом. Работает и без
-запущенной модели. Свернутая панель ничего не замеряет.
+The "System" panel above the chat: generation speed and request queue, GPU load, temperature and power,
+VRAM, CPU, RAM (including how much the model itself takes) and disk.
+The charts show the last two minutes; hover to see values from the past. Works even without
+a running model. A collapsed panel measures nothing.
 
-## Настройки
+## Settings
 
-| Переменная | Значение |
+| Variable | Meaning |
 |---|---|
-| `STRATA_DIR` | папка `terminal` проекта Strata (по умолчанию `../terminal` или `../strata/terminal`) |
-| `STRATA_UI_MOCK=1` | добавляет профиль с тестовым движком без GPU |
+| `STRATA_DIR` | `terminal` folder of the Strata project (default `../terminal` or `../strata/terminal`) |
+| `STRATA_UI_MOCK=1` | adds a profile with a test engine without GPU |
 
-Порт интерфейса меняется ключом `--port`.
+The interface port is changed with the `--port` option.
 
-## Устройство
+## Structure
 
-- `beton_ui.py` — локальный сервер на стандартной библиотеке: профили, процесс модели, прокси чата.
-- `sysmon.py` — замеры системы (датчики видеокарты берутся из `serve/telemetry.py` Strata).
-- `static/` — страница без сборки и без зависимостей.
+- `beton_ui.py` — local server on the standard library: profiles, model process, chat proxy.
+- `sysmon.py` — system readings (GPU sensors are taken from Strata's `serve/telemetry.py`).
+- `static/` — a page without a build step and without dependencies.
 
-Код Strata не меняется, поэтому обновление Strata интерфейс не затирает.
+Strata code is not changed, so updating Strata does not overwrite the interface.

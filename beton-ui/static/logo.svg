@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <!-- Beton: буква B из двух литых плит, отверстия — следы опалубки на бетоне -->
+  <!-- Beton: letter B from two cast slabs, holes are formwork marks left on the concrete -->
   <rect width="64" height="64" rx="14" fill="#b4531f"/>
   <path d="M15 11h21a10 10 0 0 1 0 20H15z" fill="#f4f1ea"/>
   <path d="M15 34h25a9.5 9.5 0 0 1 0 19H15z" fill="#f4f1ea"/>
