@@ -47,16 +47,12 @@ __host__ __device__ constexpr int nsub(int t) {
 }
 
 template <int T> __global__ void decode_probe_kernel(const uint8_t* __restrict__ blocks, int nblk, uint32_t* __restrict__ out) {
-#if defined(__HIPCC__)
     constexpr int SGN = (T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ3_XXS || T == T_IQ3_S) ? sign_entries(T) : 1;
     __shared__ uint4 ssign[SGN];   // (the kernels' sign table, filled as native_w11_kernel fills it)
     if constexpr (SGN > 1)
         for (int i = threadIdx.x; i < SGN; i += blockDim.x) ssign[i] = sign_entry(i, SGN == 128);
     __syncthreads();
     const uint4* sg = ssign;
-#else
-    const uint4* sg = nullptr;
-#endif
     uint32_t kv[4] = {0, 0, 0, 0};
     if constexpr (T == T_IQ4_XS || T == T_IQ4_NL) {
 #pragma unroll

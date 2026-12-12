@@ -64,5 +64,49 @@ int main(int argc, char** argv) {
         std::printf("variant %d: %.1f us per call, K/V %.1f GB/s   (checksum %.6f) %s\n", v, 1000.0 * ms / iters, kv_bytes * iters / (ms / 1000.0) / 1e9, sum,
                     v == 0 ? "reference" : (v >= 1 && v <= 3) ? "(part skipped)" : same ? "bitwise = variant 0" : "DIFFERS");
     }
+    df2_attention_variant(0);
+    if (df2_bf16_ring_supported()) {
+        // the 16-bit ring (FP16 on HIP, BF16 on CUDA) of the same values, round to nearest even, against the float ring's variant 0
+        const bool f16 = df2_ring16_is_f16();
+        auto to16 = [f16](float x) -> uint16_t {
+            uint32_t u;
+            std::memcpy(&u, &x, 4);
+            if (!f16) return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // BF16 RNE (finite inputs)
+            const uint32_t sign = (u >> 16) & 0x8000u;
+            const int ex = (int) ((u >> 23) & 0xffu) - 127 + 15;
+            uint32_t man = (u & 0x7fffffu) | 0x800000u;
+            if ((u & 0x7fffffffu) == 0) return (uint16_t) sign;
+            if (ex >= 31) return (uint16_t) (sign | 0x7c00u);
+            const int shift = ex > 0 ? 13 : 14 - ex;   // normal: drop 13 bits; subnormal: also the exponent's deficit
+            if (shift > 24) return (uint16_t) sign;
+            const uint32_t rest = man & ((1u << shift) - 1u), half = 1u << (shift - 1);
+            uint32_t m = man >> shift;
+            if (rest > half || (rest == half && (m & 1u))) ++m;   // RNE; a carry into the exponent field is the right result
+            return (uint16_t) (sign | (ex > 0 ? (((uint32_t) ex << 10) + (m - 0x400u)) : m));
+        };
+        std::vector<uint16_t> h16(h.size());
+        for (size_t i = 0; i < h.size(); ++i) h16[i] = to16(h[i]);
+        uint16_t *kr16, *vr16;
+        cudaMalloc((void**) &kr16, h16.size() * 2);
+        cudaMalloc((void**) &vr16, h16.size() * 2);
+        cudaMemcpy(kr16, h16.data(), h16.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(vr16, h16.data(), h16.size() * 2, cudaMemcpyHostToDevice);
+        df2_attention_bf16(q, kr16, vr16, kb, vb, pos, ring, 2048, kDf2Kv * kDf2Gqa, kDf2Kv, part, out, xdb, nullptr);
+        cudaDeviceSynchronize();
+        cudaEventRecord(a);
+        for (int i = 0; i < iters; ++i) df2_attention_bf16(q, kr16, vr16, kb, vb, pos, ring, 2048, kDf2Kv * kDf2Gqa, kDf2Kv, part, out, xdb, nullptr);
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        float ms;
+        cudaEventElapsedTime(&ms, a, b);
+        std::vector<unsigned char> hq(8 * 4096), hd(8 * 128 * 4);
+        cudaMemcpy(hq.data(), out, hq.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hd.data(), xdb, hd.size(), cudaMemcpyDeviceToHost);
+        const double kv_bytes = 2.0 * (ctx + 8) * 1024 * 2;
+        std::printf("%s ring: %.1f us per call, K/V %.1f GB/s   %s\n", f16 ? "fp16" : "bf16", 1000.0 * ms / iters, kv_bytes * iters / (ms / 1000.0) / 1e9,
+                    (hq == ref_q && hd == ref_d) ? "bitwise = variant 0" : "DIFFERS");
+    } else {
+        std::printf("16-bit ring: not used on this device\n");
+    }
     return 0;
 }

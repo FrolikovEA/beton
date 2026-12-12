@@ -44,6 +44,9 @@ bool sync(std::string& error) {
 // Running-state copies use a private nonblocking stream. Drain the producing streams, materialize/reset on the
 // current device, and complete those operations before that stream can read or overwrite the state.
 bool prepare_deferred(const SessionState* from, const SessionState* to, std::string& error) {
+    // RDNA4 plan 20: the decode windows' FP16 GDN copies back in FP32 before a copy reads (from) or overwrites (to) them
+    if (from) from->gdn_sync_fp32();
+    if (to) to->gdn_sync_fp32();
     if ((!from || !from->gdn_defer) && (!to || !to->gdn_defer)) return true;
     if (!sync(error)) return false;
     if (from) from->flush_gdn_deferred(nullptr);

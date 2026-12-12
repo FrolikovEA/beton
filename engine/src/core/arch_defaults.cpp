@@ -60,6 +60,9 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
+        // the Q8 up read's per-token warp sums as one transposed butterfly (fused_gr.cu TS; RX 9060 XT fused_gr_bench, kernel hashes equal:
+        // -10 / -9 / -13 / -28 % read time at T 1 / 4 / 6 / 8; AMD_RDNA4_PLAN.md section 13)
+        t.push_back({"STRATA_GR_Q32_TS", "1"});
         return t;
     }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
@@ -477,6 +480,22 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         }
     }
 #endif
+    return set;
+}
+
+std::vector<std::string> apply_gfx12_small_card_defaults(const char* gcn_arch, uint64_t vram_bytes, bool integrated) {
+    std::vector<std::string> set;
+    for (const auto& kv : gfx12_small_card_env(gcn_arch, vram_bytes, integrated)) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
+        set_default(kv);
+        set.push_back(kv.first);
+    }
+    if (!set.empty()) {
+        std::fprintf(stderr, "strata: gfx12 (RDNA4), a card of %.1f GiB: decode switches on by default (+3.6%% decode on an RX 9060 XT 16 GB; "
+                             "not bit for bit the same text; NAME=0 or STRATA_GFX12_DEFAULTS=0 turns them off): ", (double) vram_bytes / (1ull << 30));
+        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
     return set;
 }
 

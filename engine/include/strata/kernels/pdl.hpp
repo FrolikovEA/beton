@@ -43,8 +43,6 @@ bool pdl_supported();
 // lets the compiler use the read-only data path (LDG.CI): without it decode on sm_61 halves (#1469).
 #if defined(__HIPCC__)
 #define STRATA_PDL_RESTRICT __restrict__
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-#define STRATA_PDL_RESTRICT __restrict__
 #else
 #define STRATA_PDL_RESTRICT
 #endif
@@ -52,25 +50,15 @@ bool pdl_supported();
 #if defined(__HIPCC__)
 inline constexpr bool kPdlPrefetch = false;   // HIP: no PDL, the kernels keep their plain loops
 #else
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-inline constexpr bool kPdlPrefetch = false;   // Pascal and older: no PDL, the prefetch only costs registers (#1469)
-#else
 inline constexpr bool kPdlPrefetch = true;    // CUDA: the weights a kernel can load before pdl_wait() are loaded there
-#endif
 /// `kernel` may be launched with the PDL attribute into `stream` now (see the header comment).
 bool pdl_launch_ok(const void* kernel, cudaStream_t stream);
 #endif
 
 __device__ __forceinline__ void pdl_wait() {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 }
 
 __device__ __forceinline__ void pdl_trigger() {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;" :::);
-#endif
 }
 
 /// `kernel<<<grid, block, smem, stream>>>(args...)`, with the PDL attribute when `pdl_launch_ok` says so.  A launch

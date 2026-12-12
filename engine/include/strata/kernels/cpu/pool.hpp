@@ -314,7 +314,7 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
-    void native_rows(int e, int r0, int r1);
+    void native_rows(int e, int r0, int r1, bool gu);   // gu: the gate/up rows (mode 5), else the down rows (mode 6)
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
@@ -448,13 +448,17 @@ private:
     // expert's intermediate (native_quant_h, once: quant 0 -> 1 -> 2); so the workers that finish the gate/up rows early start on the experts that are ready instead of waiting for the slowest
     // task of the phase, and the host does not quantize between the phases.  Every row is computed by the same kernel from the same bytes: the outputs are the two-phase batch's bits.
     // Every gate/up task has a lower index than every down task, a claim hands the indices out in order, and a gate/up task waits for nothing, so a waiting down task always waits for a task that is
-    // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices), not for Q2_0 down rows.
+    // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices).
+    // RDNA4 plan 16 (STRATA_POOL_DEP_Q2, on unless "0"): Q2_0 gate/up or down rows too (most IQ packs: IQ2_S / IQ2_XXS / IQ1_M gate/up with Q2_0 down).  The
+    // tasks call the two-phase batch's native_rows, and the first thread at an expert's down rows quantizes its intermediate with the two-phase batch's
+    // function (act_quant_any for Q2_0 down, native_quant_h otherwise): the same bits.
     struct alignas(64) DepExpert {
         std::atomic<int32_t> gu_left{0};
         std::atomic<int32_t> quant{0};
     };
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
+    bool dep_q2_ = true;                 // STRATA_POOL_DEP_Q2, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
     void dep_task(int i);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.

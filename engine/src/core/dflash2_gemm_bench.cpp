@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     int iters = 50;
     bool q4 = false;
     bool q4lite = false;
+    int bench_cols = 8;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "q4") == 0) {
             q4 = true;
@@ -27,6 +28,8 @@ int main(int argc, char** argv) {
             q4 = false;
         } else if (std::strcmp(argv[i], "q4lite") == 0) {
             q4lite = true;
+        } else if (argv[i][0] == 'c' && std::atoi(argv[i] + 1) >= 1 && std::atoi(argv[i] + 1) <= 8) {
+            bench_cols = std::atoi(argv[i] + 1);   // cN: N activation columns (the context GEMMs fc / kv run with the round's new tokens, 1..8)
         } else if (int n = std::atoi(argv[i]); n > 0) {
             iters = n;
         }
@@ -107,7 +110,7 @@ int main(int argc, char** argv) {
         if (q4) for (int v = 27; v <= 45; ++v) vars.push_back(v);
         for (int var : vars) {
             strata::kernels::df2_gemm_variant(var);
-            const int ncols = 8;
+            const int ncols = bench_cols;
             {   // bitwise against variant 1
                 strata::kernels::Df2Mat m[3];
                 for (int i = 0; i < sh.mats; ++i) m[i] = {wbuf + woff[i], y + yoff[i], sh.n_out[i], q4};

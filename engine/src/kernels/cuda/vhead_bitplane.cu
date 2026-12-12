@@ -76,11 +76,7 @@ struct Q81Block {
 };
 static_assert(sizeof(Q81Block) == 36);
 
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
-#define STRATA_VHEAD_SM80 1
-#else
 #define STRATA_VHEAD_SM80 0
-#endif
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);
@@ -904,19 +900,7 @@ __global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict
 }
 
 int current_cc() {
-#if defined(__HIPCC__)
     return 0;
-#else
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
-    int mj = 0, mn = 0;
-    if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
-    }
-    return strata::cc_of(mj, mn);
-#endif
 }
 
 }  // namespace

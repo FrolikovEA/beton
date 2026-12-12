@@ -51,7 +51,42 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// RDNA4 plan 14 (STRATA_HC4, HIP): q8_down (hc4) / q8_up (hc4_up) hold the 4-bit layout below instead of Q8_0 (1 = int4,
+    /// 2 = IQ4_NL grid, 0 = Q8_0), or (plan 15, STRATA_HC_Q8S) 3 = the split Q8 layout (kHcQ8Split); q8_inject stays Q8_0 (or
+    /// null: bf16 w_inject).  The same for every token of a window.
+    int hc4 = 0;
+    int hc4_up = 0;
 };
+
+/// RDNA4 plan 14: the 4-bit hyper-connection layout (STRATA_HC4).  A matrix of `rows` x `cols` (cols contiguous) is cut into
+/// chunks of K = hc4_chunk(cols) columns; chunk (r, k)'s K / 2 bytes of 4-bit codes start at (r * cols / K + k) * K / 2 and
+/// are ordered for the decode kernels' lanes: value w of the chunk (step s = w / 128, lane l = w % 128 / 4, j = w % 4) sits in
+/// the 16-bit word of (s, l) - with npair = K / 256 word pairs, s < 2 npair: byte (s / 2) * 128 + l * 4 + (s & 1) * 2, else
+/// byte npair * 128 + l * 2 - as nibble j (bits 4 j ..).  One fp16 scale per 32 values follows all codes: [r][cols / 32] at
+/// byte rows * cols / 2.  A value is scale * code, code = the nibble as int4 (mode 1) or IQ4_NL's grid entry (mode 2).
+inline int64_t hc4_chunk(int64_t cols) { return (cols > 640 && cols % 640 == 0) ? 640 : cols; }
+inline int64_t hc4_bytes(int64_t elements) { return elements / 2 + elements / 32 * 2; }
+/// RDNA4 plan 15 (STRATA_HC_Q8S): the split Q8 layout, format 3 of FusedGrArgs::hc4.  The same int8 codes and fp16 scales as
+/// Q8_0, regrouped per chunk of K = hc4_chunk(cols) values (a row's K-column piece, as the decode kernels read it): the chunk's
+/// K codes first (every lane's 4 values one 4-byte aligned word), then its K / 32 fp16 scales - K + K / 16 bytes a chunk, chunk
+/// (r, k) at (r * cols / K + k) * (K + K / 16).  The same size as Q8_0; the values (scale * code) are identical, so the reads
+/// are bitwise Q8_0's.
+inline constexpr int kHcQ8Split = 3;
+/// Q8_0 blocks (34 bytes: fp16 scale, 32 codes) of a matrix with `cols` columns and `elements` values -> the split layout
+inline void q8_0_to_split(const uint8_t* q8, uint8_t* out, int64_t elements, int64_t cols) {
+    const int64_t K = hc4_chunk(cols), bpc = K / 32, nch = elements / K, cb = K + K / 16;
+    for (int64_t ch = 0; ch < nch; ++ch)
+        for (int64_t b = 0; b < bpc; ++b) {
+            const uint8_t* p = q8 + (ch * bpc + b) * 34;
+            uint8_t* o = out + ch * cb;
+            for (int j = 0; j < 32; ++j) o[b * 32 + j] = p[2 + j];
+            o[K + 2 * b] = p[0];
+            o[K + 2 * b + 1] = p[1];
+        }
+}
+/// bf16 (round to nearest even) of every value of a 4-bit hc matrix (`mode` 1 or 2) or a split Q8 one (`mode` 3, the same
+/// bf16 as fused_gr_dequant_q8_0 of its Q8_0 blocks), for the paths that read bf16
+void fused_gr_dequant_hc4(const uint8_t* src, uint16_t* bf16, int64_t rows, int64_t cols, int mode, void* stream);
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
@@ -81,6 +116,8 @@ void fused_gr_set_fast(int on);
 void fused_gr_v3_pf(int mask);
 /// The bench only: registers / spills / shared memory / resident blocks a multiprocessor of the v3 kernels (T = 4), one line each.
 void fused_gr_v3_print_resources();
+// The bench only (STRATA_BENCH_RES=1): registers, scratch, shared memory and resident blocks a CU of the gfx12 Q8 read kernels
+void fused_gr_q8_print_resources();
 /// The multi read's variants (#315; not main's opt-in STRATA_GR_V3 read, which sums in another order), all computing
 /// every output with the plain read's operations in its order, so bitwise the plain read's and the single-token
 /// read's: plain (0.1.31's default: the norm one block per token, the down projection on 41 blocks), split (the norm

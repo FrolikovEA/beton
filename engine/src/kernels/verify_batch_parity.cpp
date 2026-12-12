@@ -227,13 +227,8 @@ int main() {
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     gr_post(s);
     // the engine's own rule for the batched PLE post-ops (prefill.cpp ple_batch_enabled, same toolkit arguments): off for a CUDA 12.8 build on a 12.0 card unless STRATA_PLE_BATCH says otherwise
-#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    constexpr int kRt = CUDART_VERSION;
-    constexpr bool kHip = false;
-#else
     constexpr int kRt = 0;      // a HIP build has no CUDA toolkit version: the engine passes 0 and hip = true
     constexpr bool kHip = true;
-#endif
     if (strata::ple_batch_resolve(std::getenv("STRATA_PLE_BATCH"), kRt, kHip, prop.major, prop.minor)) {
         ple(s);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)

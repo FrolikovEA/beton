@@ -45,6 +45,24 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
     prof_report();
     prof_free();
+    if (timing_ && rounds > 0)   // STRATA_DF2_TIMING=1 (serve prints nothing else for it): launch-to-result on the host against the graph's own GPU time
+        std::fprintf(stderr, "strata dflash2 timing: %lld rounds, %.3f ms a round from launch to result, the graph %.3f ms of GPU time; "
+                             "from the launch: the start marker reached at %.3f%s, cudaGraphLaunch returned at %.3f, the first pick visible at %.3f, "
+                             "the stream sync returned at %.3f; the graph's span by the GPU clock %.3f ms (%lld rounds)\n",
+                     (long long) rounds, ms_draft / (double) rounds, ms_gpu / (double) rounds, ms_t_marker / (double) rounds,
+                     timing_probe_ ? " (alone, before the graph: STRATA_DF2_TIMING=2)" : "", ms_t_launch / (double) rounds,
+                     ms_t_visible / (double) rounds, ms_t_synced / (double) rounds, n_span > 0 ? ms_t_span / (double) n_span : 0.0, (long long) n_span);
+    if (timing_ && n_c > 0)
+        std::fprintf(stderr, "strata dflash2 timing: the window's commit graph by the same clock (STRATA_COMMIT_TIMING=2) starts at %+.3f "
+                             "and ends at %+.3f ms from the round's first node, running beside it %.3f ms (%lld rounds; %lld without "
+                             "a commit in reach)\n",
+                     ms_c_start / (double) n_c, ms_c_end / (double) n_c, ms_c_overlap / (double) n_c, (long long) n_c,
+                     (long long) n_c_none);
+    if (stage_stamps_ && n_span > 0) {
+        std::fprintf(stderr, "strata dflash2 graph stages (GPU clock, ms a round, STRATA_DF2_TIMING=3):");
+        for (const auto& s : stage_tot_) std::fprintf(stderr, " %s %.3f", s.first.c_str(), s.second / (double) n_span);
+        std::fputc(10, stderr);
+    }
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
@@ -62,6 +80,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
+    if (h_stamp_) cudaFreeHost(h_stamp_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
     if (cs2_) cudaStreamDestroy(cs2_);
@@ -153,6 +172,15 @@ static bool skip_part(const char* what) {
 }
 
 void Dflash2Drafter::stamp(const char* name) {
+    if (!prof_ && capturing_ >= 0 && stage_stamps_ && m_stamp_ != nullptr) {
+        // STRATA_DF2_TIMING=3: a GPU clock stamp after this stage inside the graph being captured (slots 2.. of the mapped stamps)
+        auto& names = stage_names_[capturing_];
+        if ((int) names.size() + 2 < kStampSlots) {
+            kernels::df2_gpu_stamp(m_stamp_ + 2 + names.size(), cs_);
+            names.push_back(name);
+        }
+        return;
+    }
     if (!prof_) return;
     cudaEvent_t e;
     cudaEventCreate(&e);
@@ -378,8 +406,10 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     for (int l = 0; l < L_; ++l)
         if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
     if (const char* e = std::getenv("STRATA_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
-    if (const char* e = std::getenv("STRATA_DF2_TIMING"); e && e[0] == '1') {
+    if (const char* e = std::getenv("STRATA_DF2_TIMING"); e && (e[0] == '1' || e[0] == '2' || e[0] == '3')) {
         timing_ = true;
+        timing_probe_ = e[0] == '2';   // =2: the start marker alone first, waited for, then the graph (diagnostics: perturbs the launch)
+        stage_stamps_ = e[0] == '3';   // =3: a GPU clock stamp after every stage inside the graph (adds ~100 one-thread kernels)
         cudaEventCreate(&ev_a_);
         cudaEventCreate(&ev_b_);
     }
@@ -417,6 +447,12 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
+    if (timing_) {   // STRATA_DF2_TIMING: the graph's first and last nodes write the GPU's clock here (RDNA4 plan 18), =3 also after every stage
+        if (!mapped(kStampSlots * 8, &hd, &dd)) { err = "dflash2: mapped stamps"; return false; }
+        h_stamp_ = (uint64_t*) hd;
+        m_stamp_ = (uint64_t*) dd;
+        stamp_khz_ = kernels::df2_gpu_stamp_khz();
+    }
     if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
@@ -600,7 +636,7 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd, /*prefer_tc=*/true);
-            stamp("gemm:kp");
+            stamp(l == 0 ? "gemm:kp.l0" : "gemm:kp");
             if (ring_bf16_)
                 df2_kv_ring_bf16(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
             else
@@ -629,8 +665,14 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, xqc_, xdc_, cs);
         stamp("df2_rms_quant");
         if (log_on_) {   // the ring log: these codes and scales are all the K/V of all layers are made from (see begin_request)
-            cudaMemcpyAsync(h_logq_, xqc_, (size_t) n * N_, cudaMemcpyDeviceToHost, cs);
-            cudaMemcpyAsync(h_logd_, xdc_, (size_t) n * (N_ / 32) * 4, cudaMemcpyDeviceToHost, cs);
+            const size_t bq = (size_t) n * N_, bd = (size_t) n * (N_ / 32) * 4;
+            if (m_logq_ != nullptr && m_logd_ != nullptr && bq % 16 == 0 && bd % 16 == 0) {
+                df2_copy_to_mapped2(m_logq_, xqc_, bq, m_logd_, xdc_, bd, cs);   // into the mapped staging, on this stream's queue
+            } else {
+                cudaMemcpyAsync(h_logq_, xqc_, bq, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(h_logd_, xdc_, bd, cudaMemcpyDeviceToHost, cs);
+            }
+            stamp("ring_log");
         }
         if (!record_kv(n, cs, xqc_, xdc_, d_meta_ + 0, err)) return false;
     } catch (const std::exception& e) {
@@ -774,6 +816,10 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         ~Df2PdlScope() { kernels::pdl_scope() = prev; }
     };
     const Df2PdlScope pdl_guard(kernels::pdl_supported());
+    if (m_stamp_ != nullptr) kernels::df2_gpu_stamp(m_stamp_ + 0, cs_);
+    stage_names_[n].clear();
+    capturing_ = n;   // stamp(): STRATA_DF2_TIMING=3 stage stamps go into this graph
+    struct CaptureEnd { int& c; ~CaptureEnd() { c = -1; } } capture_end{capturing_};
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     bool ok = true;
     if (n == 0) {
@@ -802,6 +848,8 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
         fork_ = false;
     }
+    if (m_stamp_ != nullptr) kernels::df2_gpu_stamp(m_stamp_ + 1, cs_);
+    capturing_ = -1;
     cudaGraph_t graph = nullptr;
     cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
@@ -1019,6 +1067,23 @@ void Dflash2Drafter::init_ring_log() {
     const char* off = std::getenv("STRATA_DF2_RING_LOG");
     if (off && off[0] == '0') { log_on_ = false; return; }
     if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
+    // RDNA4 plan 18, STRATA_DF2_LOG_KERNEL=1 (opt-in): the staging is mapped, and a kernel writes the codes and scales into it.
+    // The two device-to-host copies in the drafter's graph take 0.39 ms of its 2.8 ms GPU span on an RX 9060 XT (Windows), the
+    // kernel 0.02 ms; but the round runs beside the window's commit graph (~1 ms, the GDN states) and both are bound by VRAM
+    // bandwidth, so the draft's wall time did not change (2.887 vs 2.887 ms a window, 3 pairs) and the copies stay the default.
+    static const bool log_kernel = [] { const char* e = std::getenv("STRATA_DF2_LOG_KERNEL"); return e && e[0] == '1'; }();
+    if (log_kernel) {
+        void* d = nullptr;
+        auto map_one = [&](void** h, size_t bytes, void*& dev) {
+            if (*h != nullptr) return;
+            if (mapped(bytes, h, &d)) { dev = d; return; }
+            (void) cudaGetLastError();
+            if (*h != nullptr) cudaFreeHost(*h);
+            *h = nullptr;
+        };
+        map_one((void**) &h_logq_, (size_t) kRows * N_, m_logq_);
+        map_one((void**) &h_logd_, (size_t) kRows * (N_ / 32) * 4, m_logd_);
+    }
     if (h_logq_ == nullptr && cudaHostAlloc((void**) &h_logq_, (size_t) kRows * N_, cudaHostAllocDefault) != cudaSuccess) h_logq_ = nullptr;
     if (h_logd_ == nullptr && cudaHostAlloc((void**) &h_logd_, (size_t) kRows * (N_ / 32) * 4, cudaHostAllocDefault) != cudaSuccess) h_logd_ = nullptr;
     log_on_ = h_logq_ != nullptr && h_logd_ != nullptr;
@@ -1405,6 +1470,9 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!context_wait(err)) return false;
     if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
+    // diagnostics (RDNA4 plan 18): every stream of the device idle before the round, so the drafter's stages run alone
+    static const bool devsync = [] { const char* e = std::getenv("STRATA_DF2_DEVSYNC"); return e && e[0] == '1'; }();
+    if (devsync) (void) cudaDeviceSynchronize();
     const Clock::time_point t0 = Clock::now();
     const bool wide = n_new > kRows;
     if (wide) {
@@ -1434,6 +1502,16 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
+    // RDNA4 plan 18: when the GPU reaches the start marker (host-observed): =2 waits for the marker alone before the graph goes in,
+    // =1 after the graph's launch below (the caller waits for the draft anyway)
+    auto wait_marker = [&] {
+        (void) cudaStreamQuery(cs_);
+        const Clock::time_point w0 = Clock::now();
+        while (cudaEventQuery(ev_a_) == cudaErrorNotReady && ms_since(w0) < 50.0) {}
+        (void) cudaGetLastError();
+        ms_t_marker += ms_since(t0);
+    };
+    if (timing_ && timing_probe_ && !prof_) wait_marker();
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
@@ -1445,10 +1523,13 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         prof_collect();
     } else
     if (cudaGraphLaunch(ex, cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (timing_) ms_t_launch += ms_since(t0);   // the host's cudaGraphLaunch (RDNA4 plan 17)
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
+    if (timing_ && !timing_probe_ && !prof_) wait_marker();
     launch_t0_ = t0;
     launch_n_ = n_new;
+    launch_g_ = g_idx;
     launch_pos0_ = pos0;
     launched_ = true;
     return true;
@@ -1461,7 +1542,45 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
+    if (timing_ && !prof_ && ndraft_ > 0) {
+        // RDNA4 plan 17: when the select kernel's first pick lands in the mapped output, against when the stream sync returns
+        // (measurement only: the wait is bounded, and the sync below still decides)
+        const Clock::time_point w0 = Clock::now();
+        while (((volatile int32_t*) h_out_)[0] == -1 && ms_since(w0) < 50.0) {}
+        ms_t_visible += ms_since(t0);
+    }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (timing_) ms_t_synced += ms_since(t0);
+    if (h_stamp_ != nullptr && stamp_khz_ > 0 && !prof_) {   // the graph's span by the GPU's own clock (first node to last)
+        const uint64_t a0 = ((volatile uint64_t*) h_stamp_)[0], a1 = ((volatile uint64_t*) h_stamp_)[1];
+        if (a1 > a0) { ms_t_span += (double) (a1 - a0) / stamp_khz_; ++n_span; }
+        int cn = 0;
+        const volatile uint64_t* cst = kernels::df2_commit_stamps(&cn);
+        if (cst != nullptr && cn >= 2 && a1 > a0) {   // the commit launched just before this round, when it is in reach (10 ms)
+            const uint64_t c0 = cst[0], c1 = cst[cn - 1];
+            if (c0 != 0 && c1 > c0 && (double) c0 + 10.0 * stamp_khz_ > (double) a0 && c0 < a1) {
+                ms_c_start += ((double) c0 - (double) a0) / stamp_khz_;
+                ms_c_end += ((double) c1 - (double) a0) / stamp_khz_;
+                const uint64_t o0 = std::max(c0, a0), o1 = std::min(c1, a1);
+                ms_c_overlap += o1 > o0 ? (double) (o1 - o0) / stamp_khz_ : 0.0;
+                ++n_c;
+            } else {
+                ++n_c_none;
+            }
+        }
+        if (stage_stamps_ && a1 > a0) {   // =3: the stages' own spans, by name (the stamp after a stage minus the one before it)
+            const auto& names = stage_names_[launch_g_];
+            uint64_t prev = a0;
+            for (size_t i = 0; i <= names.size(); ++i) {
+                const uint64_t t = i < names.size() ? ((volatile uint64_t*) h_stamp_)[2 + i] : a1;
+                const std::string nm = i < names.size() ? names[i] : std::string("tail");
+                const double ms = t >= prev ? (double) (t - prev) / stamp_khz_ : 0.0;
+                prev = t;
+                auto it = std::find_if(stage_tot_.begin(), stage_tot_.end(), [&](const auto& s) { return s.first == nm; });
+                if (it == stage_tot_.end()) stage_tot_.emplace_back(nm, ms); else it->second += ms;
+            }
+        }
+    }
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;
@@ -1488,10 +1607,23 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: debug ring sync"; return false; }
     if (ring_bf16_) {
         std::vector<uint16_t> tmp(per);
+        const bool f16 = kernels::df2_ring16_is_f16();   // HIP: FP16 bits, CUDA: BF16 bits
+        auto half_to_float = [](uint16_t h) -> uint32_t {   // IEEE binary16 -> binary32 bits, exact
+            const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+            uint32_t ex = (h >> 10) & 0x1fu, man = h & 0x3ffu;
+            if (ex == 0x1fu) return sign | 0x7f800000u | (man << 13);   // inf / nan
+            if (ex == 0) {
+                if (man == 0) return sign;
+                int e = -1;   // subnormal: normalize
+                do { man <<= 1; ++e; } while ((man & 0x400u) == 0);
+                return sign | ((uint32_t) (127 - 15 - e) << 23) | ((man & 0x3ffu) << 13);
+            }
+            return sign | ((ex + 112u) << 23) | (man << 13);
+        };
         auto expand = [&](const void* src, float* dst) -> bool {
             if (cudaMemcpy(tmp.data(), src, per * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
             for (size_t i = 0; i < per; ++i) {
-                const uint32_t u = (uint32_t) tmp[i] << 16;
+                const uint32_t u = f16 ? half_to_float(tmp[i]) : (uint32_t) tmp[i] << 16;
                 std::memcpy(dst + i, &u, 4);
             }
             return true;

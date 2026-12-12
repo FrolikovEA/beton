@@ -81,7 +81,9 @@ __device__ __forceinline__ int dot2(int w0, int w1, const int* q, int acc) {
     return dot4_s8(w1, q[1], acc);
 }
 
-template <int NC, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+// Q6_K: the same compiler trap as IQ4_XS below: at NC = 2 the default UNR 5 gives 36 VGPRs and serialised loads (61 us on the
+// 2560 x 6144 gate matrix against 43.7 us with UNR 4, -28 %); UNR 4 is also the best for NC 3 and 4 (-3..-5 %).  Bit-identical.
+template <int NC, int UNR = (NC <= 1 ? 5 : NC <= 4 ? 4 : 2)>
 __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                        float* __restrict__ y, int n_in, int n_out,
                                                        const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
@@ -160,7 +162,15 @@ template <> struct KFmt<13> { static constexpr int B = 176; };
 template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };
 
-template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
+// UNR (software-unroll depth of the super-block loop; the order of the per-lane additions is the same for every UNR, so
+// the result is bit-identical).  IQ4_XS (23), measured on gfx1200 in isolation (scratchpad roof/dense_bench.cpp, the
+// production launch on the real qkv / gate / ssm_out / head shapes, weights from DRAM): with UNR 5 at NC = 2 the compiler
+// schedules the loads one after the other (39 VGPRs instead of ~80), -14..-17 % of the speed; UNR 4 at NC 2 and 3 keeps
+// the loads in flight (qkv 57.5 -> 49.7 us, head 1257 -> 1048 us at NC 2; NC 3 -6..-8 %); NC 1, 4 and >= 5 stay as before.
+template <int FMT, int NC,
+          int UNR = (FMT == 21 ? (NC >= 8 ? 1 : 2)   // IQ3_S at NC 8: UNR 2 -> 1 is -25 % (74.7 -> 55.6 us on 2560 x 6144)
+                     : FMT == 23 ? (NC <= 1 ? 5 : NC <= 3 ? 4 : NC <= 4 ? 3 : 2)
+                                 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
 __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                       float* __restrict__ y, int n_in, int n_out,
                                                       const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
@@ -251,10 +261,111 @@ __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict_
     }
 }
 
+// IQ4_XS decode GEMV for gfx12: the arithmetic and the per-lane order of the additions are those of rdna_kq_kernel<23, ...>
+// (the result is bit-identical), but the loop has no 64-bit VALU address math.  The ISA of the generic kernel
+// (llvm -save-temps) spends ~25 % of its ~65 VALU instructions per super-block (NC = 4) on v_add_co_u32 / v_add_co_ci /
+// v_mad_co_u64 for the weight and the q8_1 column pointers, each followed by an s_wait_alu.  Here
+//   - the row is wave-uniform (readfirstlane), so the per-super-block meta (d, scales_h, scales_l: 8 bytes, the same for the
+//     whole wave) is a scalar load;
+//   - the nibbles and the q8_1 columns are buffer loads: an SGPR descriptor, a lane-constant VGPR offset and an SGPR
+//     per-super-block offset, which the compiler cannot turn back into pointer arithmetic.
+// Measured (isolated, DRAM-cold weights, real shapes): see AMD_RDNA4_PLAN.md, section 21.  STRATA_RDNA_KQ23=0 selects the
+// generic kernel.  The 4th descriptor word 0x31004000 is the gfx11/gfx12 raw-buffer default (Composable Kernel).
+constexpr int kBufRsrcWord3 = 0x31004000;
+
+template <int NC, int UNR>
+__global__ void __launch_bounds__(256) rdna_kq23_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                        float* __restrict__ y, int n_in, int n_out,
+                                                        const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+    constexpr int BB_ = 136;
+    const int lane = threadIdx.x & 31;
+    int row = __builtin_amdgcn_readfirstlane(blockIdx.x * 8 + (threadIdx.x >> 5));
+    if (w2 != nullptr && row >= n_out) {
+        row -= n_out;
+        w = w2;
+        y = y2;
+        n_out = n_out2;
+    }
+    if (row >= n_out) return;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int j = lane >> 2, l0 = (lane & 3) * 8;
+    const int hl = l0 >= 16 ? 4 : 0;
+    const uint32_t woff = 8u + 16u * (uint32_t) j + (uint32_t) (l0 & 15);   // lane's 8 nibble bytes inside the super-block
+    const uint32_t xd_off = 36u * (uint32_t) j;                              // lane's q8_1 block (ds, then qs)
+    const uint32_t xq_off = xd_off + 4u + (uint32_t) l0;
+    const uint8_t* wr = w + (size_t) row * nsb * BB_;
+    const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(wr), (short) 0, nsb * BB_, kBufRsrcWord3);
+    const int xcol = xs * 36;
+    const __amdgpu_buffer_rsrc_t rx = __builtin_amdgcn_make_buffer_rsrc(const_cast<Q81*>(x), (short) 0, NC * xcol, kBufRsrcWord3);
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB_;
+        const uint32_t m0 = *reinterpret_cast<const uint32_t*>(b);       // d | scales_h << 16 (wave-uniform)
+        const uint32_t m1 = *reinterpret_cast<const uint32_t*>(b + 4);   // scales_l (wave-uniform)
+        const auto qq = __builtin_amdgcn_raw_buffer_load_b64(rw, (int) woff, sb * BB_, 0);
+        const int w0 = (int) iq4_lut4((qq[0] >> hl) & 0x0f0f0f0fu);
+        const int w1 = (int) iq4_lut4((qq[1] >> hl) & 0x0f0f0f0fu);
+        const uint32_t sh = m0 >> 16;
+        const int ls = (int) (((m1 >> (8 * (j >> 1))) >> (4 * (j & 1))) & 0xfu) | (int) (((sh >> (2 * j)) & 3u) << 4);
+        const float f1 = __half2float(__ushort_as_half((unsigned short) (m0 & 0xffffu))) * (float) (ls - 32);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int so = c * xcol + sb * 288;
+            const uint32_t dbits = __builtin_amdgcn_raw_buffer_load_b32(rx, (int) xd_off, so, 0);
+            const auto qv = __builtin_amdgcn_raw_buffer_load_b64(rx, (int) xq_off, so, 0);
+            const float d8 = __half2float(__ushort_as_half((unsigned short) (dbits & 0xffffu)));
+            int s1 = dot4_s8(w0, (int) qv[0], 0);
+            s1 = dot4_s8(w1, (int) qv[1], s1);
+            acc[c] = fmaf(d8 * f1, (float) s1, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+bool kq23_fast_enabled() {
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        const char* e = std::getenv("STRATA_RDNA_KQ23");
+        const bool off = e != nullptr && e[0] == '0';
+        ok[dev] = (!off && cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx12(p.gcnArchName)) ? 2 : 1;
+    }
+    return ok[dev] == 2;
+}
+
+template <int NC, int UNR>
+void kq23_launch_nc(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, cudaStream_t s, const uint8_t* w2, float* y2,
+                    int n_out2, unsigned blocks) {
+    rdna_kq23_kernel<NC, UNR><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2);
+}
+
 template <int FMT>
 void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
                      const uint8_t* w2, float* y2, int n_out2) {
     const unsigned blocks = (unsigned) ((n_out + 7) / 8 + (w2 ? (n_out2 + 7) / 8 : 0));
+    if constexpr (FMT == 23) {
+        if (kq23_fast_enabled()) {
+            switch (ncols) {
+                case 1: kq23_launch_nc<1, 5>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                case 2: kq23_launch_nc<2, 4>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                case 3: kq23_launch_nc<3, 2>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                case 4: kq23_launch_nc<4, 2>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                case 5: kq23_launch_nc<5, 2>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                case 6: kq23_launch_nc<6, 2>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                case 7: kq23_launch_nc<7, 2>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+                default: kq23_launch_nc<8, 2>(wb, x, y, n_in, n_out, s, w2, y2, n_out2, blocks); return;
+            }
+        }
+    }
     switch (ncols) {
         case 1: rdna_kq_kernel<FMT, 1><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
         case 2: rdna_kq_kernel<FMT, 2><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;

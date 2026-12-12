@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
     if (std::getenv("STRATA_GR_V3") == nullptr) setenv("STRATA_GR_V3", "0", 1);
 #endif
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (std::getenv("STRATA_BENCH_RES") != nullptr) { K::fused_gr_q8_print_resources(); return 0; }
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
@@ -152,8 +153,20 @@ int main(int argc, char** argv) {
                             us[0], us[1], same ? "bitwise equal" : "DIFFERS", h);
                 if (!same) ++failures;
             }
+    // STRATA_BENCH_Q8S=1 (RDNA4 plan 15): the Q8 reads take the split Q8 layout (format 3) of the same Q8_0 blocks; the hashes must
+    // stay the Q8_0 read's
+    // (=up: the up matrix only, the down matrix stays Q8_0)
+    const char* q8s_env = std::getenv("STRATA_BENCH_Q8S");
+    const bool q8s_up = q8s_env != nullptr, q8s_down = q8s_up && std::strcmp(q8s_env, "up") != 0;
+    const int f_down = q8s_down ? K::kHcQ8Split : 0, f_up = q8s_up ? K::kHcQ8Split : 0;
+    auto to_split = [&](std::vector<uint8_t> q, int64_t cols, bool on) {
+        if (!on) return q;
+        std::vector<uint8_t> s(q.size());
+        K::q8_0_to_split(q.data(), s.data(), (int64_t) (q.size() / 34 * 32), cols);
+        return s;
+    };
     {   // the Q8_0 read against the bf16 read: relative RMS error of lo / mixed / R / inject, and the q8_1 image against mixed
-        const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
+        const std::vector<uint8_t> qd = to_split(q8_0_of_bf16(wd, D), D, q8s_down), qu = to_split(q8_0_of_bf16(wu, LR), LR, q8s_up);
         uint8_t *dqd, *dqu, *dqm; unsigned* dcnt;
         cudaMalloc((void**) &dqd, qd.size()); cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice);
         cudaMalloc((void**) &dqu, qu.size()); cudaMemcpy(dqu, qu.data(), qu.size(), cudaMemcpyHostToDevice);
@@ -173,6 +186,7 @@ int main(int argc, char** argv) {
             for (int q = 0; q < 2; ++q) {
                 for (int t = 0; t < T; ++t) {
                     a[t].q8_down = q ? dqd : nullptr; a[t].q8_up = q ? dqu : nullptr;
+                    a[t].hc4 = q ? f_down : 0; a[t].hc4_up = q ? f_up : 0;
                     a[t].q8_mixed = (uint8_t*) dqm + (size_t) t * (N / 32) * 36; a[t].q8_cnt = dcnt;
                 }
                 cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
@@ -227,7 +241,7 @@ int main(int argc, char** argv) {
     if (cold_sets > 1) {
         // the engine reads a different layer's weights every time: rotate over `cold_sets` copies (13 MB each)
         std::vector<uint16_t*> cwd(cold_sets), cwu(cold_sets), cwi(cold_sets);
-        const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
+        const std::vector<uint8_t> qd = to_split(q8_0_of_bf16(wd, D), D, q8s_down), qu = to_split(q8_0_of_bf16(wu, LR), LR, q8s_up);
         std::vector<uint8_t*> cqd(cold_sets), cqu(cold_sets);
         std::vector<float*> cwn(cold_sets);
         for (int c = 0; c < cold_sets; ++c) {
@@ -256,7 +270,7 @@ int main(int argc, char** argv) {
                     a.bo_prev = dbo + (size_t) t * N; a.inj_prev = dinj + (size_t) t * HC;
                     a.w_norm = cwn[c]; a.w_down = cwd[c]; a.w_up = cwu[c]; a.w_inject = cwi[c];
                     if (with_q) { a.q8_mixed = dqm + (size_t) t * (N / 32) * 36; a.q8_cnt = dcnt; }
-                    if (f == 2) { a.q8_down = cqd[c]; a.q8_up = cqu[c]; }
+                    if (f == 2) { a.q8_down = cqd[c]; a.q8_up = cqu[c]; a.hc4 = f_down; a.hc4_up = f_up; }
                     a.lo = dlo + (size_t) t * LR; a.rs = drs + (size_t) t * HC;
                     a.inject_out = dio + (size_t) t * HC; a.mixed = dmix + (size_t) t * N;
                 }

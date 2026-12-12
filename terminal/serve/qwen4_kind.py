@@ -19,6 +19,7 @@ from pathlib import Path
 
 ARCH = "qwen4exp_q4_lite"
 REFERENCE = "component:strata-q4-lite"
+Q4_EXE_NAMES = ("strata-q4-lite", "beton-35b")   # the file names the standalone engine is known by
 #: run config keys this module turns into flags: removed from the config the generic start sees
 CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")
 SPLIT_MARK = "_qwen4_split"           # set on the copy the generic path gets, so it is not unpacked twice
@@ -41,7 +42,7 @@ def is_qwen4(cfg) -> bool:
         return False
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     ref = cfg.get("exe")                                  # "component:strata-q4-lite" (the GGUF build) or "component:strata-q4-lite/strata-q4-lite" (a .strata build)
-    return cfg.get("arch") == ARCH or ref == REFERENCE or (isinstance(ref, str) and ref.startswith(REFERENCE + "/")) or exe.startswith("strata-q4-lite")
+    return cfg.get("arch") == ARCH or ref == REFERENCE or (isinstance(ref, str) and ref.startswith(REFERENCE + "/")) or exe.startswith(Q4_EXE_NAMES)
 
 
 def parse_info(text: str) -> dict:
@@ -556,8 +557,8 @@ def _is_windows() -> bool:
 
 
 def is_strata_q4_exe(exe) -> bool:
-    """The program is the standalone `strata-q4-lite` (the .strata builds' engine), not the Strata engine program that runs the GGUF build."""
-    return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("strata-q4-lite")
+    """The program is the standalone `strata-q4-lite` (the .strata builds' engine, also under its beton name), not the Strata engine program that runs the GGUF build."""
+    return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower().startswith(Q4_EXE_NAMES)
 
 
 def is_strata_build(cfg: dict | None) -> bool:

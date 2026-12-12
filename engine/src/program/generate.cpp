@@ -4604,6 +4604,27 @@ int main(int argc, char** argv) {
 #endif
             }
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            {   // a discrete gfx12 card of 16 GiB or less (gfx12_extra.hpp gfx12_small_card_env): the engine's main card decides, as for
+                // the 16 GiB Blackwell ADAPT_FETCH rule (STRATA_PRIMARY_DEVICE); its memory is read without making a context on it
+                const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
+                int pd = pv != nullptr ? std::atoi(pv) : 0, ndv = 0;
+                if (cudaGetDeviceCount(&ndv) != cudaSuccess || pd < 0 || pd >= ndv) pd = 0;
+                cudaDeviceProp mp{};
+                if (cudaGetDeviceProperties(&mp, pd) == cudaSuccess)
+                    strata::core::apply_gfx12_small_card_defaults(mp.gcnArchName, (uint64_t) mp.totalGlobalMem, mp.integrated != 0);
+                (void) cudaGetLastError();
+            }
+            // STRATA_ADAPT_SWAPS_DEFAULT (set by the gfx12 small-card defaults on Windows, gfx12_extra.hpp): the adaptive tier's swaps a round
+            // when --adapt-swaps is not given; the later coverage rules still see the count as not given
+            if (!o.adapt_swaps_given) {
+                const char* sv = std::getenv("STRATA_ADAPT_SWAPS_DEFAULT");
+                const int n_sw = sv != nullptr ? std::atoi(sv) : 0;
+                if (n_sw > 0 && n_sw != o.adapt_swaps) {
+                    std::fprintf(stderr, "strata: adaptive tier: %d swaps a round instead of %d (STRATA_ADAPT_SWAPS_DEFAULT; --adapt-swaps N "
+                                         "overrides)\n", n_sw, o.adapt_swaps);
+                    o.adapt_swaps = n_sw;
+                }
+            }
 #if defined(_WIN32)
             const bool win_host = true;
 #else
@@ -4741,11 +4762,7 @@ int main(int argc, char** argv) {
                         strata::core::nv8211_main_card_flag() = 0;
                     }
                 }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
-                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION);
-#else
                 strata::core::apply_nv_defaults(m0, n0, main_vram, 0);
-#endif
                 strata::core::apply_spec_adapt_default(m0, n0);
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
@@ -25090,6 +25107,7 @@ int main(int argc, char** argv) {
                     return h;
                 };
                 const ConvStateSizes z = conv_state_sizes(g, ss);
+                ss.gdn_sync_fp32();   // RDNA4 plan 20: the FP16 GDN copy back in FP32 before the hash reads it
                 uint64_t h_gdn = hash_dev(ss.gdn_state, z.gdn, 1469598103934665603ull);
                 if (std::getenv("STRATA_STATE_HASH_GDN") != nullptr && ss.gdn_alloc > 0) {   // per GDN layer: which one differs first
                     const size_t per = z.gdn / (size_t) ss.gdn_alloc;

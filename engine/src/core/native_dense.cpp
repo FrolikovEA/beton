@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -139,6 +140,20 @@ uint16_t half_bits(float f) {
     if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
     return (uint16_t) (sign | h);
 }
+float half_value(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const int e = (h >> 10) & 0x1f;
+    const uint32_t m = h & 0x3ffu;
+    float f;
+    if (e == 0) f = std::ldexp((float) m, -24);
+    else if (e == 31) f = m ? NAN : INFINITY;
+    else f = std::ldexp((float) (m | 0x400u), e - 25);
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u |= sign;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
     std::vector<uint8_t> out((size_t) (n / 32 * 34));
     for (uint64_t b = 0; b < n / 32; ++b) {
@@ -153,6 +168,198 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
     return out;
 }
 // A bf16 matrix (the pack file's values) as Q8_0, ggml's reference rounding; the blocks are independent, so a few threads
+// Experiment (RDNA4 plan 14): STRATA_HC_Q4_SIM=q4|nl|nl16 rounds the hyper-connection down / up rows through a 4-bit format
+// before their Q8_0 copy is made, to measure the quality of a 4-bit hc read without its kernels:
+//   q4   - symmetric int4 [-8, 7], one fp16 scale per 32 values, the scale searched for the least squared error
+//   nl   - the IQ4_NL grid, one fp16 scale per 32, scale searched
+//   nl16 - the IQ4_NL grid, one fp16 scale per 16, scale searched
+// Off (unset) by default; the values change, so a run with it is not the released model.
+int hc_q4_sim_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_HC_Q4_SIM");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+        if (std::strcmp(v, "q4") == 0) return 1;
+        if (std::strcmp(v, "nl") == 0) return 2;
+        if (std::strcmp(v, "nl16") == 0) return 3;
+        std::fprintf(stderr, "strata: STRATA_HC_Q4_SIM=%s is not q4, nl or nl16: ignored\n", v);
+        return 0;
+    }();
+    return m;
+}
+float half_value(uint16_t h);
+int hc4_mode();
+bool hc_q4_sim_name(const std::string& name) {
+    // STRATA_HC4_ONLY=down|up|attn|ffn|all: only those rows (the sensitivity of each part, RDNA4 plan 14).  Unset: every down / up
+    // row for STRATA_HC_Q4_SIM, the down rows only for STRATA_HC4 (4-bit up rows cost KL 0.13 against bf16, the down rows 0.025)
+    static const std::string only = [] {
+        const char* v = std::getenv("STRATA_HC4_ONLY");
+        return std::string(v != nullptr && v[0] != '\0' ? v : (hc4_mode() != 0 ? "down" : "all"));
+    }();
+    if (only != "all" && name.find(only == "down" ? "_down.weight" : only == "up" ? "_up.weight" : only == "attn" ? ".hc_attn_" : ".hc_ffn_") == std::string::npos)
+        return false;
+    return name.rfind("blk.", 0) == 0 && (name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
+                                          name.ends_with(".hc_ffn_down.weight") || name.ends_with(".hc_ffn_up.weight"));
+}
+uint16_t bf16_bits_rne(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+// (Weighing a down row's errors by its hc norm's g^2 was measured, RDNA4 plan 14: no change in KL; dropped.)
+// one block of B (16 or 32) values through 4 bits: the fp16 scale (bits) searched for the least squared error, and each value's
+// nibble (mode 1: int4 code & 15, value = code * scale; mode 2: the IQ4_NL grid index, value = grid * scale)
+constexpr float kHc4Grid[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+void hc4_quant_block(const float* v, int B, int mode, uint8_t* nib, uint16_t& sbits) {
+    float amax = 0.0f;
+    for (int j = 0; j < B; ++j) amax = (std::max)(amax, std::fabs(v[j]));
+    sbits = 0;
+    for (int j = 0; j < B; ++j) nib[j] = mode == 1 ? 0 : 8;   // (value 0: int4 0; the grid's 1 * scale 0)
+    if (amax == 0.0f) return;
+    float best_e = INFINITY;
+    const int nf = 26;
+    for (int fi = 0; fi < nf; ++fi) {
+        const float f = mode == 1 ? 6.0f + 2.5f * (float) fi / (float) (nf - 1) : 100.0f + 35.0f * (float) fi / (float) (nf - 1);
+        const uint16_t hb = half_bits(amax / f);
+        const float d = half_value(hb);
+        if (d == 0.0f || !std::isfinite(d)) continue;
+        uint8_t q[32];
+        float e = 0.0f;
+        for (int j = 0; j < B; ++j) {
+            const float r = v[j] / d;
+            float c;
+            if (mode == 1) {
+                c = (std::min)(7.0f, (std::max)(-8.0f, std::nearbyint(r)));
+                q[j] = (uint8_t) ((int) c & 15);
+            } else {
+                int k = 0;
+                for (int t = 1; t < 16; ++t) if (std::fabs(r - kHc4Grid[t]) < std::fabs(r - kHc4Grid[k])) k = t;
+                c = kHc4Grid[k];
+                q[j] = (uint8_t) k;
+            }
+            e += (c * d - v[j]) * (c * d - v[j]);
+        }
+        if (e < best_e) { best_e = e; sbits = hb; std::memcpy(nib, q, (size_t) B); }
+    }
+}
+float hc4_value(uint8_t nib, uint16_t sbits, int mode) {
+    const float c = mode == 1 ? (float) ((int) (nib & 15) - ((nib & 8) ? 16 : 0)) : kHc4Grid[nib & 15];
+    return c * half_value(sbits);
+}
+// rounds n bf16 values (n % 32 == 0) in place through the format of hc_q4_sim_mode()
+void hc_q4_sim_round(uint16_t* x, uint64_t n) {
+    const int mode = hc_q4_sim_mode();
+    const int B = mode == 3 ? 16 : 32, qm = mode == 1 ? 1 : 2;
+    const uint64_t nb = n / (uint64_t) B;
+    auto work = [&](uint64_t b0, uint64_t b1) {
+        for (uint64_t b = b0; b < b1; ++b) {
+            float v[32];
+            for (int j = 0; j < B; ++j) {
+                const uint32_t u = (uint32_t) x[b * B + j] << 16;
+                std::memcpy(&v[j], &u, 4);
+            }
+            uint8_t nib[32];
+            uint16_t sb = 0;
+            hc4_quant_block(v, B, qm, nib, sb);
+            for (int j = 0; j < B; ++j) x[b * B + j] = bf16_bits_rne(hc4_value(nib[j], sb, qm));
+        }
+    };
+    const unsigned nt = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    for (auto& th : pool) th.join();
+    static std::atomic<int> done{0};
+    const int k = ++done;
+    if (k == 1 || k % 48 == 0)
+        std::fprintf(stderr, "strata: STRATA_HC_Q4_SIM (%s): %d hc matrices rounded through 4 bits\n",
+                     mode == 1 ? "q4" : mode == 2 ? "nl" : "nl16", k);
+}
+// RDNA4 plan 14: STRATA_HC4=nl (the IQ4_NL grid) or 1 (int4): the hyper-connection down rows of every layer (STRATA_HC4_ONLY=all:
+// the up rows too) are held in the 4-bit layout of fused_gr.hpp (4.5 bits a value instead of Q8_0's 8.5) and read by the HIP hc4
+// kernels.  Off by default: the values change.  RX 9060 XT, nl: -0.5 ms a decode window (-1.5%), KL against the bf16 read 0.025
+// (Q8_0: 0.018); the up rows in 4 bits cost KL 0.13 (RDNA4 plan, section 14).
+int hc4_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_HC4");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "strata: STRATA_HC4 is read by the HIP kernels only: ignored\n");
+        return 0;
+#else
+        if (std::strcmp(v, "nl") == 0) return 2;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "q4") == 0) return 1;
+        std::fprintf(stderr, "strata: STRATA_HC4=%s is not 1, q4 or nl: ignored\n", v);
+        return 0;
+#endif
+    }();
+    return m;
+}
+// RDNA4 plan 15: STRATA_HC_Q8S=up (the gfx12 default, gfx12_extra.hpp) | 1 (down and up) | down holds those hc rows' Q8_0 in the
+// split layout of fused_gr.hpp (per chunk: the codes, then the fp16 scales) for the HIP kernels' format 3: the same values (bitwise
+// the Q8_0 read), each lane's 4 codes one aligned 4-byte load instead of two 16-bit ones.  RX 9060 XT fused_gr_bench: the up read
+// -7..-12% (T 1-8); the down read gains nothing (T 4-7 +0.4..1.3 us), so the default splits the up rows only.  =0 turns it off.
+int hc_q8s_mode() {   // 0 off, 1 down + up, 2 up, 3 down
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_HC_Q8S");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "strata: STRATA_HC_Q8S is read by the HIP kernels only: ignored\n");
+        return 0;
+#else
+        if (std::strcmp(v, "up") == 0) return 2;
+        if (std::strcmp(v, "down") == 0) return 3;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "all") == 0) return 1;
+        std::fprintf(stderr, "strata: STRATA_HC_Q8S=%s is not up, down, all or 1: ignored\n", v);
+        return 0;
+#endif
+    }();
+    return m;
+}
+bool hc_q8s_on() { return hc_q8s_mode() != 0; }
+bool hc_q8s_name(const std::string& name) {
+    const int m = hc_q8s_mode();
+    const bool down = name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_ffn_down.weight");
+    const bool up = name.ends_with(".hc_attn_up.weight") || name.ends_with(".hc_ffn_up.weight");
+    return name.rfind("blk.", 0) == 0 && ((down && (m == 1 || m == 3)) || (up && (m == 1 || m == 2)));
+}
+std::vector<uint8_t> hc4_encode(const uint16_t* x, int64_t rows, int64_t cols, int mode) {
+    const int64_t n = rows * cols, K = strata::kernels::hc4_chunk(cols), npair = K / 256, cb_n = cols / 32;
+    std::vector<uint8_t> out((size_t) strata::kernels::hc4_bytes(n), 0);
+    const int64_t nb = n / 32;
+    auto work = [&](int64_t b0, int64_t b1) {
+        for (int64_t b = b0; b < b1; ++b) {
+            const int64_t r = b / cb_n, cb = b - r * cb_n;
+            float v[32];
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t u = (uint32_t) x[r * cols + cb * 32 + j] << 16;
+                std::memcpy(&v[j], &u, 4);
+            }
+            uint8_t nib[32];
+            uint16_t sb = 0;
+            hc4_quant_block(v, 32, mode, nib, sb);
+            for (int jj = 0; jj < 32; ++jj) {
+                const int64_t col = cb * 32 + jj, k = col / K, w = col - k * K, s = w / 128, l = (w % 128) / 4, j = w % 4;
+                const int64_t off = (r * (cols / K) + k) * (K / 2) + (s < 2 * npair ? (s / 2) * 128 + l * 4 + (s & 1) * 2 : npair * 128 + l * 2) + j / 2;
+                out[(size_t) off] |= (uint8_t) (nib[jj] << (4 * (j & 1)));
+            }
+            std::memcpy(out.data() + n / 2 + b * 2, &sb, 2);
+        }
+    };
+    const unsigned nt = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * (int64_t) i / nt, nb * (int64_t) (i + 1) / nt);
+    for (auto& th : pool) th.join();
+    return out;
+}
+// the value of element (r, c) of a hc4_encode image, read back the way the layout says (the load-time self-check)
+float hc4_read_back(const std::vector<uint8_t>& img, int64_t rows, int64_t cols, int mode, int64_t r, int64_t c) {
+    const int64_t K = strata::kernels::hc4_chunk(cols), npair = K / 256, k = c / K, w = c - k * K, s = w / 128, l = (w % 128) / 4, j = w % 4;
+    const int64_t off = (r * (cols / K) + k) * (K / 2) + (s < 2 * npair ? (s / 2) * 128 + l * 4 + (s & 1) * 2 : npair * 128 + l * 2) + j / 2;
+    const uint8_t nib = (uint8_t) ((img[(size_t) off] >> (4 * (j & 1))) & 15);
+    uint16_t sb;
+    std::memcpy(&sb, img.data() + rows * cols / 2 + (r * (cols / 32) + c / 32) * 2, 2);
+    return hc4_value(nib, sb, mode);
+}
 std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     std::vector<uint8_t> out((size_t) (n / 32 * 34));
     const uint64_t nb = n / 32;
@@ -449,7 +656,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
+                    std::vector<uint16_t> simv;
+                    if (hc_q4_sim_mode() != 0 && hc_q4_sim_name(tensor.name)) {
+                        const uint16_t* src = (const uint16_t*) gguf.tensor_data(tensor);
+                        simv.assign(src, src + n);
+                        hc_q4_sim_round(simv.data(), n);
+                    }
+                    const std::vector<uint8_t> q8 = q8_0_of_bf16(simv.empty() ? (const uint16_t*) gguf.tensor_data(tensor) : simv.data(), n);
                     void* allocation = nullptr;
                     auto status = cudaMalloc(&allocation, q8.size());
                     DevicePtr data(allocation);
@@ -560,11 +773,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     void* p = nullptr;
                     std::vector<uint8_t> q8;
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
+                    const bool split = !f32_inject && hc_q8s_on() && hc_q8s_name(tensor.name);   // RDNA4 plan 15
+                    if (split) {
+                        q8.resize((size_t) bytes);
+                        strata::kernels::q8_0_to_split((const uint8_t*) gguf.tensor_data(tensor), q8.data(), (int64_t) ref.ne0 * (int64_t) ref.ne1,
+                                                       (int64_t) ref.ne0);
+                    }
                     if (cudaMalloc(&p, bytes) != cudaSuccess ||
-                        cudaMemcpy(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
+                        cudaMemcpy(p, f32_inject || split ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
+                    if (split) ref.hc4 = strata::kernels::kHcQ8Split;
                     ref.hc_q8 = p;
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
@@ -578,6 +798,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // single-GPU default: add_hc_skip) from the pack file on the host, and has no bf16 copy at all. The
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
             uint64_t made = 0;
+            int hc4_checked = 0;
             for (auto& [name, ref] : table.table_) {
                 if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
@@ -586,18 +807,65 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (ref.ne0 % 32 != 0 || ref.elements != ref.ne0 * ref.ne1 || (!skipped && ref.bytes != (uint64_t) ref.elements * 2)) {
                     err = "native dense (STRATA_HC_Q8): " + name + " is not a bf16 matrix"; return false;
                 }
-                const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+                constexpr int kSplit = strata::kernels::kHcQ8Split;
+                int h4 = hc4_mode() != 0 && hc_q4_sim_name(name) ? hc4_mode() : 0;
+                if (h4 != 0 && !skipped) { err = "STRATA_HC4: " + name + " has a bf16 copy on the GPU (the 4-bit read needs the single-GPU hc layout)"; return false; }
+                if (h4 != 0 && hc_q4_sim_mode() != 0) { err = "STRATA_HC4 and STRATA_HC_Q4_SIM are two ways to the same experiment: set one"; return false; }
+                if (h4 == 0 && skipped && hc_q8s_on() && hc_q8s_name(name)) h4 = kSplit;   // plan 15 (a GPU-quantized copy keeps Q8_0)
+                const uint64_t nb = (uint64_t) ref.elements / 32,
+                               bytes = h4 != 0 && h4 != kSplit ? (uint64_t) strata::kernels::hc4_bytes((int64_t) ref.elements) : nb * 34;
                 void* p = nullptr;
                 if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
                 weights_.push_back(p);
                 if (skipped) {
                     std::vector<uint16_t> host;
                     if (!table.read_bf16_host(name, host, err)) return false;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
-                    if (cudaMemcpy(p, q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (hc_q4_sim_mode() != 0 && hc_q4_sim_name(name)) hc_q4_sim_round(host.data(), (uint64_t) host.size());
+                    std::vector<uint8_t> q8 = h4 != 0 && h4 != kSplit ? hc4_encode(host.data(), (int64_t) ref.ne1, (int64_t) ref.ne0, h4)
+                                                                      : q8_0_of_bf16(host.data(), (uint64_t) host.size());
+                    if (h4 == kSplit) {   // the same Q8_0 blocks, codes and scales apart
+                        std::vector<uint8_t> s(q8.size());
+                        strata::kernels::q8_0_to_split(q8.data(), s.data(), (int64_t) ref.elements, (int64_t) ref.ne0);
+                        q8.swap(s);
+                    }
+                    if (q8.size() != bytes || cudaMemcpy(p, q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + name; return false;
                     }
+                    if (h4 != 0 && hc4_checked++ < 2) {   // the first down and up matrix: the GPU's read of the layout against the host's
+                        uint16_t* dv = nullptr;
+                        std::vector<uint16_t> back((size_t) ref.elements);
+                        if (cudaMalloc(&dv, (size_t) ref.elements * 2) != cudaSuccess) { err = "STRATA_HC4: self-check alloc"; return false; }
+                        strata::kernels::fused_gr_dequant_hc4((const uint8_t*) p, dv, (int64_t) ref.ne1, (int64_t) ref.ne0, h4, nullptr);
+                        const bool ok = cudaMemcpy(back.data(), dv, (size_t) ref.elements * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        cudaFree(dv);
+                        uint64_t bad = 0;
+                        double e2 = 0.0, x2 = 0.0;
+                        for (int64_t r = 0; ok && r < (int64_t) ref.ne1; ++r)
+                            for (int64_t c = 0; c < (int64_t) ref.ne0; ++c) {
+                                const size_t i = (size_t) (r * (int64_t) ref.ne0 + c);
+                                float want;
+                                if (h4 == kSplit) {   // chunk (i / K): K codes, then K / 32 fp16 scales
+                                    const size_t K = (size_t) strata::kernels::hc4_chunk((int64_t) ref.ne0), w = i % K;
+                                    const uint8_t* cb = q8.data() + i / K * (K + K / 16);
+                                    want = half_value((uint16_t) (cb[K + 2 * (w / 32)] | cb[K + 2 * (w / 32) + 1] << 8)) * (float) (int8_t) cb[w];
+                                } else {
+                                    want = hc4_read_back(q8, (int64_t) ref.ne1, (int64_t) ref.ne0, h4, r, c);
+                                }
+                                if (back[i] != bf16_bits_rne(want)) ++bad;
+                                uint32_t u = (uint32_t) host[i] << 16, ub = (uint32_t) back[i] << 16;
+                                float a, b;
+                                std::memcpy(&a, &u, 4); std::memcpy(&b, &ub, 4);
+                                e2 += (double) (a - b) * (a - b); x2 += (double) a * a;
+                            }
+                        std::fprintf(stderr, "strata: %s: %s %lldx%lld, the GPU read of the layout: %llu of %llu values differ from the host's; "
+                                             "relative rms error against bf16 %.4f\n",
+                                     h4 == kSplit ? "STRATA_HC_Q8S (split Q8)" : h4 == 2 ? "STRATA_HC4 (IQ4_NL grid)" : "STRATA_HC4 (int4)", name.c_str(), (long long) ref.ne1,
+                                     (long long) ref.ne0, (unsigned long long) bad, (unsigned long long) ref.elements, x2 > 0 ? std::sqrt(e2 / x2) : 0.0);
+                        if (!ok || bad != 0) { err = "STRATA_HC4 / STRATA_HC_Q8S: the GPU's read of the layout does not match the host's"; return false; }
+                    }
+                    ref.hc4 = h4;
                 } else {
+                    if (hc_q4_sim_mode() != 0) { err = "STRATA_HC_Q4_SIM: " + name + " has a bf16 copy on the GPU (not simulated)"; return false; }
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
                 }
                 ref.hc_q8 = p;
@@ -725,7 +993,8 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
-    strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
+    if (w.hc4 != 0) strata::kernels::fused_gr_dequant_hc4((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.ne1, w.ne0, w.hc4, stream);
+    else strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
 }
 

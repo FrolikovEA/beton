@@ -27,6 +27,17 @@
 
 namespace strata::core {
 
+/// RDNA4 plan 20 (STRATA_GDN_H16): the decode windows' FP16 copy of the GDN state matrices (the conv histories stay in
+/// gdn_state).  `valid`: it holds the current state; `live`: it leads, the FP32 matrices are stale (both or neither).
+/// `stream`: the stream the windows and their commits run on.
+struct GdnH16State {
+    uint16_t* buf = nullptr;
+    int64_t layers = 0, mat = 0, stride = 0;   ///< layers, values a matrix, gdn_state's floats a layer
+    bool valid = false, live = false, poison = false;
+    void* stream = nullptr;
+    int device = -1;
+};
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
@@ -47,6 +58,15 @@ struct SessionState {
     void flush_gdn_deferred(void* stream) const;
     void flush_gdn_deferred_layer(int64_t ordinal, void* stream) const;
     bool reset_gdn_deferred(void* stream) const;
+    // RDNA4 plan 20 (STRATA_GDN_H16): the FP16 copy the decode windows use, shared by the session's shallow copies.
+    // Every reader or writer of gdn_state's matrices outside those windows calls gdn_sync_fp32() first (outside any
+    // stream capture): it brings the FP32 matrices up to date when the copy leads (a conversion on the windows' stream,
+    // then a sync of it) and marks the copy stale.  A window calls gdn_use_h16(stream) before it reads the copy.
+    std::shared_ptr<GdnH16State> gdn_h16;
+    bool init_gdn_h16(const ModelGeometry& g, int device, bool poison, std::string& error);
+    void gdn_sync_fp32() const;
+    void gdn_use_h16(void* stream) const;
+    uint16_t* gdn_h16_layer(int64_t ordinal) const;   ///< global GDN ordinal, as gdn_state's rows
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;

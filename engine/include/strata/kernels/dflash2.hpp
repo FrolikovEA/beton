@@ -48,9 +48,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 /// Flash-Next geometry (also used by the SYCL backend; SYCL rejects causal mode).
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
-/// True when the active device runs the CUDA sm_80+ BF16 TC attention path (so a BF16 KV ring is bit-exact and halves KV ring traffic).
+/// True when the active device runs an attention whose 16-bit KV ring is bit-exact and halves KV ring traffic: the CUDA sm_80+ BF16
+/// TC path, or (HIP) the gfx11 / gfx12 WMMA path with an FP16 ring (STRATA_DF2_F16_RING=0 keeps the float ring there).
 bool df2_bf16_ring_supported();
-/// BF16 KV ring variant of df2_attention (kring/vring hold uint16_t bf16 bits [kv_heads][ring_slots][128]; kblk/vblk stay float).
+/// The 16-bit ring's format: FP16 bits on HIP, BF16 bits on CUDA.
+bool df2_ring16_is_f16();
+/// 16-bit KV ring variant of df2_attention (kring/vring hold uint16_t bits [kv_heads][ring_slots][128], df2_ring16_is_f16; kblk/vblk stay float).
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
@@ -65,6 +68,29 @@ void df2_rope_inv(float theta, double* inv, void* stream);
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream);
 /// Fill pos[i] = pos0 + i for i in 0..rows-1 on the device (async batched context updates without host sync).
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream);
+/// Copies b1 bytes src1 -> dst1 and b2 bytes src2 -> dst2 in one kernel (dst: mapped host memory's device aliases; b1, b2 multiples of 16):
+/// the drafter's ring log without device-to-host copies in its graph.
+void df2_copy_to_mapped2(void* dst1, const void* src1, size_t b1, void* dst2, const void* src2, size_t b2, void* stream);
+/// Diagnostics (STRATA_DF2_TIMING): one thread writes the GPU's constant-rate clock to *out (HIP wall_clock64, CUDA %globaltimer).
+void df2_gpu_stamp(uint64_t* out, void* stream);
+/// The rate of df2_gpu_stamp's clock in kHz (ticks a millisecond), 0 when unknown.
+double df2_gpu_stamp_khz();
+/// RDNA4 plan 19 (measurement only, STRATA_COMMIT_TIMING=2): the verifier publishes the host side of its commit graph's
+/// GPU-clock stamps (n slots, slot 0 its first node, slot n-1 its last), so the drafter can place its own graph against it.
+void df2_set_commit_stamps(const uint64_t* host, int n);
+const volatile uint64_t* df2_commit_stamps(int* n);
+/// Reads and rewrites `bytes` at p in place (unchanged), then only reads them, stamping the GPU clock before, between and
+/// after into stamps[0..2] (mapped).  `sink`: a device word that is practically never written.  Measurement only.
+void df2_bw_probe(void* p, size_t bytes, unsigned* sink, uint64_t* stamps, void* stream);
+/// Reads `bytes` at p and stores them back unchanged (experiment only).
+void df2_bw_touch(void* p, size_t bytes, void* stream);
+/// RDNA4 plan 20 (quality experiment only): rounds the first matrix_floats of each of `layers` GDN states (stride_floats
+/// apart) in place to FP16 (mode 1) or BF16 (mode 2) precision, as a 16-bit store would keep them.
+void df2_round16(float* state, int layers, int64_t stride_floats, int64_t matrix_floats, int mode, void* stream);
+/// RDNA4 plan 20 (measurement only): adds the states' magnitude histogram to out_dev[0..65] (device memory, 66 words):
+/// [0] zeros, [b] floor(log2|x|) == b - 41 (1: below, 63: at or above the range), [64] max |x| bits, [65] non-finite.
+void df2_state_stats(const float* state, int layers, int64_t stride_floats, int64_t matrix_floats, unsigned* out_dev,
+                     void* stream);
 /// The same table computed on the host (double precision, bitwise the CUDA kernel up to sincosf): table [rows][2][64].  The SYCL port uses this one: a kernel with FP64 operations on an Arc Alchemist (IGC DP emulation) slows every later kernel of the process by 2x or more, so the drafter has no device FP64.
 void df2_rope_table_cpu(const int32_t* pos, int rows, float theta, float* table);
 void df2_gemm_variant(int v);

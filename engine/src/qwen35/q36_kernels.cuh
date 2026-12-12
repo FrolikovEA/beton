@@ -37,23 +37,9 @@ __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v))
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math (CMakeLists.txt);
 // this file is not, so on CUDA the division and the exponential they use are spelled out as the instructions that flag selects
 // (div.approx.ftz, rcp.approx.ftz, ex2.approx.ftz via __expf).  HIP builds have no such flag: plain operators.
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-__device__ __forceinline__ float fdiv_fm(float a, float b) {
-    float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-    return r;
-}
-__device__ __forceinline__ float frcp_fm(float a) {
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
-    return r;
-}
-__device__ __forceinline__ float fexp_fm(float a) { return __expf(a); }
-#else
 __device__ __forceinline__ float fdiv_fm(float a, float b) { return a / b; }
 __device__ __forceinline__ float frcp_fm(float a) { return 1.0f / a; }
 __device__ __forceinline__ float fexp_fm(float a) { return expf(a); }
-#endif
 
 /// One lane's element `v` of a 32-element q8_1 block (the warp is the block): native_quantize_q8_1_kernel's body.
 /// `y` points at the row's blocks, `i` is the element index within the row.

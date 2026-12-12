@@ -103,13 +103,8 @@ namespace {
 // STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
 // (sm120_series.hpp ple_batch_default), which says so once.
 bool ple_batch_enabled() {
-#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    constexpr int kRt = CUDART_VERSION;
-    constexpr bool kHip = false;
-#else
     constexpr int kRt = 0;
     constexpr bool kHip = true;
-#endif
     static const char* env = std::getenv("STRATA_PLE_BATCH");
     int dev = 0, major = 0, minor = 0;
     if (env == nullptr && !kHip) {
@@ -3777,15 +3772,6 @@ int64_t Prefill::short_read_default(int64_t base) {
     const bool cls = stream_floor_class_measured();
     // a CUDA compute capability 12.0 card (BW-12: the batched read of a 17 to 64 token piece is 1.3 to 2.3 times faster than the windows on an RTX 5090)
     bool sm120 = false;
-#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    {
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            sm120 = strata::sm120_default(major, minor);
-        (void) cudaGetLastError();
-    }
-#endif
     return strata::prefill::short_read_default(base, cls, cls && layers_all_fused_only(), staged_fo_on(), trellis_g1151_all_fused() && layers_any_folded(),
                                                sm120 && layers_all_fused_only());
 }
@@ -4459,6 +4445,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    ss.gdn_sync_fp32();   // RDNA4 plan 20: the decode windows' FP16 GDN copy back in the FP32 state this prompt continues
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
@@ -9277,6 +9264,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return (size_t) depth < sg.stage_ss.size() && sg.stage_ss[(size_t) depth] != nullptr ? sg.stage_ss[(size_t) depth] : m.ss;
     };
     core::SessionState* ssp = ss_of(0);
+    for (size_t i = 0; i < segs.size(); ++i)   // RDNA4 plan 20: the decode windows' FP16 GDN copies back in the FP32 states
+        if (core::SessionState* x = ss_of(i)) x->gdn_sync_fp32();
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
     for (const Seg& sg : segs) n += sg.n;

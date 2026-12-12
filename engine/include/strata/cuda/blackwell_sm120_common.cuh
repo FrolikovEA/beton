@@ -11,16 +11,9 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(GGML_USE_HIP)
-#include <cuda_runtime.h>
-#define STRATA_SM120_HD __host__ __device__ __forceinline__
-#define STRATA_SM120_DEV __device__ __forceinline__
-#define STRATA_SM120_IS_CUDA 1
-#else
 #define STRATA_SM120_HD inline
 #define STRATA_SM120_DEV inline
 #define STRATA_SM120_IS_CUDA 0
-#endif
 
 namespace strata::blackwell_sm120 {
 
@@ -37,21 +30,14 @@ using strata::core::choose_qwen4_sm120_tile;
 /// Covers worst-case Qwen4 INT8 m16n8k32 K=256 sums (127 * 127 * 256 = 4,129,024 < 4,194,304) with 0 ULP error,
 /// bypassing GeForce Blackwell's quarter-rate I2F.F32.S32 pipe.
 STRATA_SM120_HD float i32_to_f32_fast_0x4B400000(int32_t x) {
-#if defined(__CUDA_ARCH__) && STRATA_SM120_IS_CUDA
-    return __int_as_float(x + 0x4B400000) - 12582912.0f;
-#else
     const uint32_t biased = static_cast<uint32_t>(x + 0x4B400000);
     float f = 0.0f;
     std::memcpy(&f, &biased, sizeof(f));
     return f - 12582912.0f;
-#endif
 }
 
 /// Portable host + CUDA byte-permutation helper (maps to PTX prmt.b32 on device).
 STRATA_SM120_HD uint32_t byte_perm_u32(uint32_t a, uint32_t b, uint32_t sel) {
-#if defined(__CUDA_ARCH__) && STRATA_SM120_IS_CUDA
-    return __byte_perm(a, b, sel);
-#else
     uint8_t bytes[8];
     std::memcpy(bytes + 0, &a, 4);
     std::memcpy(bytes + 4, &b, 4);
@@ -61,7 +47,6 @@ STRATA_SM120_HD uint32_t byte_perm_u32(uint32_t a, uint32_t b, uint32_t sel) {
         out |= static_cast<uint32_t>(bytes[idx]) << (8 * i);
     }
     return out;
-#endif
 }
 
 /// Branchless 3-prmt.b32 register lookup of 4 packed 4-bit indices (in low nibbles of each byte of idx_bytes_0_to_15)
@@ -91,55 +76,27 @@ STRATA_SM120_HD uint32_t prmt_lut16_s8x4(uint32_t idx_bytes_0_to_15, const uint3
 /// so ptxas cannot sink constant weight loads past the barrier.
 STRATA_SM120_DEV uint32_t pdl_wait_fenced(uint32_t preloaded_weight_word) {
     uint32_t keep = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("" : "+r"(keep) : "r"(preloaded_weight_word));
-    asm volatile("griddepcontrol.wait;\n" ::: "memory");
-#else
     (void) preloaded_weight_word;
-#endif
     return keep;
 }
 
 /// Signal dependent PDL kernels that they may begin overlapping constant weight loads.
 STRATA_SM120_DEV void pdl_launch_dependents() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 /// Streamed 16-byte global weight load with L2 evict-first cache policy so large MoE scans do not thrash pinned L2 state.
 STRATA_SM120_DEV uint4 ld_global_evict_first_v4(const void* ptr) {
     uint4 out;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 0))
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
-                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-                 : "l"(ptr), "l"(policy));
-#elif defined(__CUDA_ARCH__)
-    out = __ldcs(reinterpret_cast<const uint4*>(ptr));
-#else
     std::memcpy(&out, ptr, sizeof(out));
-#endif
     return out;
 }
 
 /// Native sm_80..sm_120 INT8 Tensor Core m16n8k32 MMA (full-rate on Blackwell).
 STRATA_SM120_DEV void sm120_mma_s8_m16n8k32(
     int32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const int32_t (&c)[4]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "r"(b[0]), "r"(b[1]),
-          "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]));
-#else
     (void) a;
     (void) b;
     for (int i = 0; i < 4; ++i) d[i] = c[i];
-#endif
 }
 
 /// Native Blackwell sm_120a block-scaled NVFP4 mxf4nvf4 m16n8k64 MMA (requires compute_120a / sm_120a).
@@ -150,23 +107,11 @@ STRATA_SM120_DEV void sm120a_mma_mxf4nvf4_m16n8k64(
     const float (&c)[4],
     uint32_t sfa_ue4m3x4,
     uint32_t sfb_ue4m3x4) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    asm volatile(
-        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, "
-        "{%14}, {0, 0}, {%15}, {0, 0};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a_e2m1[0]), "r"(a_e2m1[1]), "r"(a_e2m1[2]), "r"(a_e2m1[3]),
-          "r"(b_e2m1[0]), "r"(b_e2m1[1]),
-          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
-          "r"(sfa_ue4m3x4), "r"(sfb_ue4m3x4));
-#else
     (void) a_e2m1;
     (void) b_e2m1;
     (void) sfa_ue4m3x4;
     (void) sfb_ue4m3x4;
     for (int i = 0; i < 4; ++i) d[i] = c[i];
-#endif
 }
 
 /// Host helper: configures Blackwell L2 persistence window (clamped to driver hardware max).

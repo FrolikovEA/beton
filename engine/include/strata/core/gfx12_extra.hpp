@@ -26,6 +26,7 @@
 //                            Off: STRATA_MMQ_KQ=0, STRATA_GFX12_DEFAULTS=0, STRATA_DEFAULTS=026.  (The fused variant, STRATA_PF_FUSED_KQ, stays a flag.)
 #pragma once
 
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -45,6 +46,11 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(co
     if (off != nullptr && off[0] == '0') return t;
     if (defaults026) return t;
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
+    // RDNA4 plan 15 (RX 9060 XT, fused_gr_bench, every kernel hash equal): the hc down read's x shared by a warp's rows, the up read's
+    // lo in registers (T <= 6), and the up rows' Q8_0 in the split layout (aligned code loads): the hc read -4..-4.5 us at T 4-6
+    t.push_back({"STRATA_GR_DOWN_XR", "1"});
+    t.push_back({"STRATA_GR_Q32_LREG", "1"});
+    t.push_back({"STRATA_HC_Q8S", "up"});
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
@@ -65,6 +71,42 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_value_changing_env(const char* gcn_arch) {
     return gfx12_value_changing_env(gcn_arch, strata::qwen_defaults_026());
+}
+
+/// The decode defaults of a discrete gfx12 card with 16 GiB or less (RX 9060 XT 16 GB, RX 9070 / 9070 XT; not the 32 GB R9700, which keeps the
+/// table above alone), measured on a Windows 11 RX 9060 XT 16 GB + Ryzen 9 9900X, Qwen3.8-Flash-Next IQ2_XS, DFlash2, serve, three requests of
+/// 1,024 greedy tokens, four interleaved rounds (AMD_RDNA4_PLAN.md section 12):
+///   STRATA_HIP_FAST_DEC=1  the RDNA decode matvecs (rdna_mmvq / rdna_kq / rdna_gr), the switch gfx1151 and discrete gfx11 already have on
+///                          (KL 4.2e-11..7.6e-7, top-1 exact there): 72.4 -> 74.5 tok/s (+2.8%, 4 of 4 rounds), windows of 4..8 tokens 2-3 ms faster.
+///   STRATA_ADAPT_FETCH=1   the PCIe share's copies also fill the VRAM expert tier, beside the tier's own copies from RAM (generate.cpp
+///                          adapt_fetch): hit rate 76% -> 84.5%, CPU pool 10.0 -> 7.5 ms a window; with FAST_DEC 75.0 tok/s (+3.6%, 4 of 4).
+///                          Mode 2 (instead of the tier's copies, the 16 GiB Blackwell default of nv_defaults.hpp) was slower here: 73.8.
+///   STRATA_ADAPT_SWAPS_DEFAULT=24 (Windows only)  the adaptive tier's swaps a round when --adapt-swaps is not given (96 otherwise).  On
+///                          Windows the tier's copies come from pageable memory (generate.cpp pin_blobs is compiled out there), so the
+///                          driver stages them and the tier's thread, which the verify loop joins after the draft, waits on them: the join
+///                          took 1.1-2.5 ms a window.  Interleaved rounds (section 13.3), ms a window: 96 swaps 34.15, 48 33.05, then in a
+///                          second series 48 33.76 / 32 33.12 / 24 32.38 (join ~0.3 ms, hit rate 84.6 -> 83.5%); every 8 windows was no better.
+/// Neither gives bit-for-bit the same text (no serve run does on such a card: expert placement follows timing).  Off: NAME=0,
+/// STRATA_GFX12_DEFAULTS=0, STRATA_DEFAULTS=026.  `vram_bytes`: the engine's main card (cudaDeviceProp::totalGlobalMem; 0 = unknown = none).
+inline constexpr const char* kGfx12AdaptFetchMode = "1";
+inline constexpr uint64_t kGfx12SmallCardVramBytes = 16ull << 30;
+inline constexpr const char* kGfx12WinAdaptSwaps = "24";
+inline std::vector<std::pair<std::string, std::string>> gfx12_small_card_env(const char* gcn_arch, uint64_t vram_bytes, bool integrated,
+                                                                               bool defaults026) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch) || integrated || vram_bytes == 0 || vram_bytes > kGfx12SmallCardVramBytes) return t;
+    const char* off = std::getenv("STRATA_GFX12_DEFAULTS");
+    if (off != nullptr && off[0] == '0') return t;
+    if (defaults026) return t;
+    t.push_back({"STRATA_HIP_FAST_DEC", "1"});
+    t.push_back({"STRATA_ADAPT_FETCH", kGfx12AdaptFetchMode});
+#if defined(_WIN32)
+    t.push_back({"STRATA_ADAPT_SWAPS_DEFAULT", kGfx12WinAdaptSwaps});
+#endif
+    return t;
+}
+inline std::vector<std::pair<std::string, std::string>> gfx12_small_card_env(const char* gcn_arch, uint64_t vram_bytes, bool integrated) {
+    return gfx12_small_card_env(gcn_arch, vram_bytes, integrated, strata::qwen_defaults_026());
 }
 
 }  // namespace strata::core

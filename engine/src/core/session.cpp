@@ -214,6 +214,94 @@ void SessionState::flush_gdn_deferred(void* stream) const {
     if (gdn_defer) for (int64_t i = 0; i < gdn_alloc; ++i) flush_gdn_deferred_layer(gdn_ord0 + i, stream);
 }
 
+// ---------------------------------------------------------------- RDNA4 plan 20: the FP16 GDN copy (STRATA_GDN_H16)
+namespace {
+struct DeviceScope {   // the copy's device for the conversion, the caller's back after it
+    int prev = -1;
+    explicit DeviceScope(int dev) {
+        if (dev >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev) (void) cudaSetDevice(dev);
+        else prev = -1;
+    }
+    ~DeviceScope() { if (prev >= 0) (void) cudaSetDevice(prev); }
+};
+}  // namespace
+
+bool SessionState::init_gdn_h16(const ModelGeometry& g, int device, bool poison, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    (void) g; (void) device; (void) poison; error = "the FP16 GDN state is not on Metal"; return false;
+#else
+    if (gdn_h16) return true;
+    if (gdn_alloc <= 0 || gdn_state == nullptr) { error = "the FP16 GDN state: no GDN state to copy"; return false; }
+    const int64_t mat = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const size_t bytes = (size_t) gdn_alloc * (size_t) mat * sizeof(uint16_t);
+    const DeviceScope on(device);
+    void* p = nullptr;
+    const cudaError_t e = cudaMalloc(&p, bytes);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        error = std::string("the FP16 GDN state: ") + cudaGetErrorString(e);
+        return false;
+    }
+    auto* h = new GdnH16State;
+    h->buf = (uint16_t*) p;
+    h->layers = gdn_alloc;
+    h->mat = mat;
+    h->stride = (int64_t) gdn_state_floats(g);
+    h->poison = poison;
+    h->device = device;
+    gdn_h16 = std::shared_ptr<GdnH16State>(h, [](GdnH16State* x) {
+        if (x->buf != nullptr) {
+            const DeviceScope on2(x->device);
+            (void) cudaFree(x->buf);
+        }
+        delete x;
+    });
+    return true;
+#endif
+}
+
+void SessionState::gdn_sync_fp32() const {
+#if !defined(STRATA_GPU_METAL)
+    if (!gdn_h16) return;
+    GdnH16State& h = *gdn_h16;
+    if (h.live) {
+        const DeviceScope on(h.device);
+        strata::kernels::gdn_state_from_h16(gdn_state, h.stride, h.buf, h.mat, h.mat, (int) h.layers, h.stream);
+        const cudaError_t e = cudaStreamSynchronize((cudaStream_t) h.stream);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "strata: the FP16 GDN state back to FP32: %s\n", cudaGetErrorString(e));
+            std::abort();
+        }
+    }
+    h.live = false;
+    h.valid = false;
+#endif
+}
+
+void SessionState::gdn_use_h16(void* stream) const {
+#if !defined(STRATA_GPU_METAL)
+    if (!gdn_h16) return;
+    GdnH16State& h = *gdn_h16;
+    h.stream = stream;
+    if (!h.valid) {
+        const DeviceScope on(h.device);
+        strata::kernels::gdn_state_to_h16(h.buf, h.mat, gdn_state, h.stride, h.mat, (int) h.layers, stream);
+        // STRATA_GDN_H16=check: NaN over the FP32 matrices while the copy leads - a reader that skipped
+        // gdn_sync_fp32 reads NaN and the window's non-finite check names it instead of a quietly stale state
+        if (h.poison) strata::kernels::gdn_state_poison(gdn_state, h.stride, h.mat, (int) h.layers, stream);
+        h.valid = true;
+    }
+    h.live = true;
+#else
+    (void) stream;
+#endif
+}
+
+uint16_t* SessionState::gdn_h16_layer(int64_t ordinal) const {
+    if (!gdn_h16 || ordinal < gdn_ord0 || ordinal >= gdn_ord0 + gdn_h16->layers) return nullptr;
+    return gdn_h16->buf + (size_t) (ordinal - gdn_ord0) * (size_t) gdn_h16->mat;
+}
+
 bool SessionState::reset_gdn_deferred(void* stream) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (gdn_defer) return cudaMemset2DAsync(gdn_defer, sizeof(strata::kernels::GdnDeferredHead), 0, sizeof(int32_t),
@@ -226,6 +314,7 @@ bool SessionState::reset_gdn_deferred(void* stream) const {
 
 
 void session_release(SessionState& s) {
+    s.gdn_h16.reset();   // RDNA4 plan 20: this reference to the FP16 GDN copy
     s.gdn_defer = nullptr;
     s.gdn_defer_owner.reset();
     s.gdn_defer_heads = 0;
@@ -248,6 +337,7 @@ namespace strata::core {
 #endif
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;
@@ -306,6 +396,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (gr.captured) return true;
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -393,6 +484,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     s.flush_gdn_deferred(stream);
@@ -409,6 +501,7 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
 
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
         err = "session_replay_full: not captured with post graphs";
         return false;
@@ -436,6 +529,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
 bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                      SessionGraphs& gr, void* stream, std::vector<double>& mixer_per_layer,
                                      double& ms_ffn, double& ms_post, std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr) {
         err = "session_replay_stages: not captured with the split";
         return false;
@@ -484,6 +578,7 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
 bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                            SessionGraphs& gr, void* stream, double& ms_mixer, double& ms_ffn, double& ms_post,
                            std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     std::vector<double> per;
     if (!session_replay_stages_per_layer(g, pos, pos_base, s, gr, stream, per, ms_ffn, ms_post, err)) return false;
     ms_mixer = 0;
@@ -493,6 +588,7 @@ bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base
 
 bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                 SessionGraphs& gr, void* stream, int k, double& ms, std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_sweep: not captured with the split";
         return false;
@@ -535,6 +631,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
 bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                    SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
                                    std::vector<double>& mixer_per_layer, std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
         return false;
@@ -699,6 +796,7 @@ void SessionLoopScratch::free() {
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
@@ -914,6 +1012,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     cudaStream_t cs = (cudaStream_t) stream;
     s.flush_gdn_deferred(stream);
     int64_t qsa_index = 0;
@@ -963,6 +1062,7 @@ namespace strata::core {
 bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, SessionState& s, float* parts_dev,
                            const float* y_miss_host, size_t parts_bytes, TokenGraph& tg, std::string& err,
                            const TokenHits* hits) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
     if (tg.captured) return true;
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
@@ -1036,6 +1136,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
+    s.gdn_sync_fp32();   // RDNA4 plan 20: the FP32 GDN matrices current before this path reads or writes them
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;

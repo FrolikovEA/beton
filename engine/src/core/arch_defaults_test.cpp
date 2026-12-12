@@ -1,6 +1,7 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
+#include "strata/core/gfx12_extra.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -201,19 +202,20 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(!gfx12_prefill_share_default("gfx1201", false));
     unset("STRATA_GFX12_DEFAULTS");
-    // gfx12: the five prompt switches and seven bit-identical decode switches, no bit-changing one
+    // gfx12: the five prompt switches and eight bit-identical decode switches, no bit-changing one
     unset("STRATA_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
-        CHECK(t.size() == 12);
-        bool attn_lane = false, attn_merge = false, tsum = false, expdec = false;
+        CHECK(t.size() == 13);
+        bool attn_lane = false, attn_merge = false, tsum = false, expdec = false, q32ts = false;
         for (const auto& kv : t) {
             if (kv.first == "STRATA_ATTN_LANECELL") attn_lane = kv.second == "1";
             if (kv.first == "STRATA_ATTN_MERGE_V2") attn_merge = kv.second == "1";
             if (kv.first == "STRATA_TSUM") tsum = kv.second == "1";
             if (kv.first == "STRATA_EXPDEC") expdec = kv.second == "1";
+            if (kv.first == "STRATA_GR_Q32_TS") q32ts = kv.second == "1";
         }
-        CHECK(attn_lane && attn_merge && tsum && expdec);   // the 0.2.7 R9700 decode measurement, bit-identical
+        CHECK(attn_lane && attn_merge && tsum && expdec && q32ts);   // the 0.2.7 R9700 decode measurement, bit-identical
         for (const auto& kv : t) CHECK(kv.first != "STRATA_HCD_EXACT");
         for (const auto& kv : t) {
             CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" &&
@@ -243,6 +245,21 @@ int main() {
 #else
     CHECK(kGfx12PromptDefaultsOn);
 #endif
+    // the WMMA prompt attention alone is on for both (measured on Windows: AMD_RDNA4_PLAN.md section 12)
+    CHECK(kGfx12WmmaDefaultOn);
+    // a discrete gfx12 card of 16 GiB or less: FAST_DEC + ADAPT_FETCH (gfx12_extra.hpp); not the 32 GB R9700, an iGPU, another arch or an unknown size
+#if defined(_WIN32)
+    constexpr size_t kSmall = 3;   // + STRATA_ADAPT_SWAPS_DEFAULT
+#else
+    constexpr size_t kSmall = 2;
+#endif
+    CHECK(gfx12_small_card_env("gfx1200", 17095983104ull, false, false).size() == kSmall);   // RX 9060 XT 16 GB as the driver reports it
+    CHECK(gfx12_small_card_env("gfx1201", 16ull << 30, false, false).size() == kSmall);
+    CHECK(gfx12_small_card_env("gfx1201", 32ull << 30, false, false).empty());
+    CHECK(gfx12_small_card_env("gfx1200", 16ull << 30, true, false).empty());
+    CHECK(gfx12_small_card_env("gfx1200", 0, false, false).empty());
+    CHECK(gfx12_small_card_env("gfx1200", 16ull << 30, false, true).empty());   // STRATA_DEFAULTS=026
+    CHECK(gfx12_small_card_env("gfx1151", 16ull << 30, false, false).empty());
     // 153-igpu: the matrix-core prompt set of the integrated Radeons, chosen by the UMA flag AND the architecture.
     // Mock device properties: {gcnArchName, integrated}.
     struct Mock { const char* name; const char* gcn; bool integrated; bool expect_on; };
@@ -353,13 +370,13 @@ int main() {
     const char* five[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"};
     for (const char* k : five) unset(k);
     CHECK(apply_arch_defaults("gfx1030", false).empty());
-    // gfx12: a discrete RDNA4 card gets its own twelve switches (five prompt, seven decode); a second call has nothing to do
+    // gfx12: a discrete RDNA4 card gets its own thirteen switches (five prompt, eight decode); a second call has nothing to do
     const char* g12[] = {"STRATA_GDN_HEAD", "STRATA_GDN_PP",  "STRATA_GDN_CONVL2",    "STRATA_GDN_NOY", "STRATA_CVEC_FUSE",
                          "STRATA_ATTN_LANECELL", "STRATA_ATTN_MERGE_V2", "STRATA_TSUM", "STRATA_EXPDEC"};
     for (const char* k : g12) unset(k);
-    unset("STRATA_SMALL_UNR"); unset("STRATA_GR_Q32_G"); unset("STRATA_GR_Q8_PFS");
+    unset("STRATA_SMALL_UNR"); unset("STRATA_GR_Q32_G"); unset("STRATA_GR_Q8_PFS"); unset("STRATA_GR_Q32_TS");
     const auto g12set = apply_arch_defaults("gfx1201", false);
-    CHECK(g12set.size() == 12);
+    CHECK(g12set.size() == 13);
     for (const char* k : g12) {
         CHECK(std::getenv(k) != nullptr);
         CHECK(std::string(std::getenv(k)) == (std::strcmp(k, "STRATA_GDN_PP") == 0 ? "2" : "1"));
@@ -617,7 +634,7 @@ int main() {
         CHECK(prompt_attn_imma_default(false, 86, false));
         CHECK(!prompt_attn_imma_default(false, 86, true));
         CHECK(!prompt_attn_imma_default(false, 120, true));
-        // the gfx12 decode switches: the arch table is v0.2.6's five prompt switches under 026, twelve otherwise; gfx1151 and the others do not move
+        // the gfx12 decode switches: the arch table is v0.2.6's five prompt switches under 026, thirteen otherwise; gfx1151 and the others do not move
         {
             const auto t26 = strata::core::arch_default_env("gfx1201", true);
             const auto t27 = strata::core::arch_default_env("gfx1201", false);
@@ -625,7 +642,8 @@ int main() {
                 for (const auto& kv : t) if (kv.first == k) return true;
                 return false;
             };
-            CHECK(t26.size() == 5 && t27.size() == 12);
+            CHECK(t26.size() == 5 && t27.size() == 13);
+            CHECK(!has(t26, "STRATA_GR_Q32_TS") && has(t27, "STRATA_GR_Q32_TS"));
             CHECK(has(t26, "STRATA_GDN_HEAD") && has(t26, "STRATA_CVEC_FUSE"));
             CHECK(!has(t26, "STRATA_ATTN_LANECELL") && !has(t26, "STRATA_ATTN_MERGE_V2") && !has(t26, "STRATA_TSUM") && !has(t26, "STRATA_EXPDEC"));
             CHECK(has(t27, "STRATA_ATTN_LANECELL") && has(t27, "STRATA_ATTN_MERGE_V2") && has(t27, "STRATA_TSUM") && has(t27, "STRATA_EXPDEC"));

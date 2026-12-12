@@ -33,9 +33,14 @@ int main() {
     unset("STRATA_GFX12_DEFAULTS");
     unset("STRATA_DEFAULTS");
     unset("STRATA_HEAD_MIX_MULTI");
-    // the exact extra: gfx12 only
+    unset("STRATA_GR_DOWN_XR"); unset("STRATA_GR_Q32_LREG"); unset("STRATA_HC_Q8S");
+    // the exact extras: gfx12 only
     CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HEAD_MIX_MULTI", "1"));
     CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
+    // RDNA4 plan 15: the hc read's bitwise load-ordering switches and the split Q8 layout of the up rows
+    CHECK(has(gfx12_exact_extra_env("gfx1200"), "STRATA_GR_DOWN_XR", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1200"), "STRATA_GR_Q32_LREG", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1200"), "STRATA_HC_Q8S", "up"));
     for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
     CHECK(gfx12_exact_extra_env(nullptr).empty());
     // the off switches
@@ -49,9 +54,11 @@ int main() {
     CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") != nullptr && std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "1");
     unset("STRATA_HEAD_MIX_MULTI");
     put("STRATA_HEAD_MIX_MULTI", "0");
+    unset("STRATA_HC_Q8S"); put("STRATA_HC_Q8S", "0");   // a user's =0 is kept: the hc rows stay Q8_0
     apply_arch_defaults("gfx1201", false);
     CHECK(std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "0");
-    unset("STRATA_HEAD_MIX_MULTI");
+    CHECK(std::string(std::getenv("STRATA_HC_Q8S")) == "0");
+    unset("STRATA_HEAD_MIX_MULTI"); unset("STRATA_HC_Q8S"); unset("STRATA_GR_DOWN_XR"); unset("STRATA_GR_Q32_LREG");
     apply_arch_defaults("gfx1030", false);
     CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
     put("STRATA_GFX12_DEFAULTS", "0");

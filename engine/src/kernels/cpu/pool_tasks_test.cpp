@@ -412,7 +412,70 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    int q2_checks = 0;
+    if (argc == 1 && cpu::q2_native_kernels(42)) {
+        // RDNA4 plan 16 (STRATA_POOL_DEP_Q2): Q2_0 down rows (and Q2_0 gate/up rows) through the one-batch call equal the
+        // two-phase batch (STRATA_POOL_DEP_Q2=0) bit for bit, whatever the workers, the host and the task count
+        std::vector<float> w((size_t) cpu::H * cpu::FF);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = 0.03f * std::sin((float) i * 0.113f) + 0.01f * std::cos((float) i * 0.007f);
+        for (int gu_type : {(int) GGML_TYPE_Q4_0, 42}) {
+            cpu::NativeFmt q;
+            std::string qerr;
+            if (!cpu::native_fmt(gu_type, 42, cpu::H, cpu::FF, q, qerr)) {
+                if (gu_type == 42) { std::printf("pool tasks: Q2_0 gate/up not a native pair here (%s): skipped\n", qerr.c_str()); continue; }
+                std::fprintf(stderr, "native_fmt(%d, Q2_0): %s\n", gu_type, qerr.c_str());
+                return 1;
+            }
+            std::vector<uint8_t> qb(q.bytes);
+            ggml_quantize_chunk((ggml_type) gu_type, w.data(), qb.data(), 0, cpu::FF, cpu::H, nullptr);
+            ggml_quantize_chunk((ggml_type) gu_type, w.data(), qb.data() + q.up_off, 0, cpu::FF, cpu::H, nullptr);
+            ggml_quantize_chunk((ggml_type) 42, w.data(), qb.data() + q.down_off, 0, cpu::H, cpu::FF, nullptr);
+            std::vector<std::vector<uint8_t>> qa(cpu::MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+            std::vector<float> xq(cpu::H);
+            for (int t = 0; t < cpu::MAXT; ++t) {
+                for (int i = 0; i < cpu::H; ++i) xq[i] = std::sin((float) (i + 7 * t) * 0.029f);
+                cpu::native_quant_act(q, xq.data(), qa[t].data());
+            }
+            const int n = 7;
+            std::vector<cpu::ExpertJobMulti> jobs(n);
+            std::vector<float> out((size_t) n * cpu::MAXT * cpu::H);
+            for (int e = 0; e < n; ++e) {
+                jobs[e].blob = qb.data();
+                jobs[e].nt = e % 3 == 0 ? 1 : e % 3 == 1 ? 3 : cpu::MAXT;
+                for (int t = 0; t < jobs[e].nt; ++t) {
+                    jobs[e].nact[t] = qa[t].data();
+                    jobs[e].act[t] = &qact[t];
+                    jobs[e].out[t] = out.data() + ((size_t) e * cpu::MAXT + t) * cpu::H;
+                }
+            }
+            put_env("STRATA_POOL_DEP_Q2", "0");
+            {
+                cpu::ExpertPool two(3, false);
+                two.run_split_multi_native(q, jobs.data(), n);
+            }
+            unset_env("STRATA_POOL_DEP_Q2");
+            const auto qref = out;
+            for (float v : qref) if (!std::isfinite(v)) { std::fprintf(stderr, "Q2_0 reference not finite\n"); return 1; }
+            for (bool host : {false, true}) for (int workers : {2, 3, 5})
+                for (int tasks : {0, 1, 41, 128}) {
+                    cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);
+                    for (int repeat = 0; repeat < 2; ++repeat) {
+                        std::fill(out.begin(), out.end(), 0.0f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                            std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                        pool.run_split_multi_native(q, jobs.data(), n);
+                        if (std::memcmp(qref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "Q2_0 one-batch mismatch gu=%d workers=%d host=%d tasks=%d repeat=%d\n", gu_type, workers,
+                                         host, tasks, repeat);
+                            return 1;
+                        }
+                        ++q2_checks;
+                    }
+                }
+        }
+    }
     std::printf("pool tasks: %d bitwise comparisons passed, %d of them in NUMA-split mode (%d with modes 0-4 "
-                "interleaved)\n", checks + split_checks + mixed_checks, split_checks + mixed_checks, mixed_checks);
+                "interleaved), %d Q2_0 one-batch against two-phase\n", checks + split_checks + mixed_checks + q2_checks,
+                split_checks + mixed_checks, mixed_checks, q2_checks);
     return 0;
 }

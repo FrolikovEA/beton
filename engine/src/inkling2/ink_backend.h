@@ -324,16 +324,6 @@ public:
 // Factory functions (CPU always built; GPU backends plug in via CMake compile definitions!)
 std::unique_ptr<InkBackend> make_cpu_backend();
 
-#ifdef INKLING_ENABLE_CUDA
-std::unique_ptr<InkBackend> make_cuda_backend();
-// true when the GPU can run the Q8_0 dense path (int8 tensor-core GEMM: compute capability 8.0 or newer)
-bool ink_cuda_q8f_supported(int gpu_index);
-// true when the GPU can run a compact GGUF trunk (Q8_ROW attention and unembed, host embedding): compute capability 6.1 or newer
-bool ink_cuda_compact_trunk_supported(int gpu_index);
-#endif
-#ifdef INKLING_ENABLE_EP_CUDA
-std::unique_ptr<InkBackend> make_ep_cuda_backend();
-#endif
 #ifdef INKLING_ENABLE_HIP
 std::unique_ptr<InkBackend> make_hip_backend();
 #endif
@@ -349,13 +339,7 @@ bool ink_sycl_is_battlemage(int gpu_index);
 inline std::unique_ptr<InkBackend> make_default_backend(bool force_cpu = false, const BackendOpts* opts = nullptr) {
     (void)opts;
     if (!force_cpu) {
-#ifdef INKLING_ENABLE_CUDA
-        // Primary InkCudaBackend natively supports .strata, .gguf, safetensors, FP16/FP8/K8V8/K8V4 KV,
-        // hybrid offload + GPU+SSD streaming, Dual-GPU EP, AND multi-GPU --layer-split!
-        return make_cuda_backend();
-#elif defined(INKLING_ENABLE_EP_CUDA)
-        return make_ep_cuda_backend();
-#elif defined(INKLING_ENABLE_HIP)
+#if defined(INKLING_ENABLE_HIP)
         return make_hip_backend();
 #elif defined(INKLING_ENABLE_METAL)
         return make_metal_backend();

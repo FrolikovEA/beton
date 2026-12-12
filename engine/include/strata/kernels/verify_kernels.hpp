@@ -116,6 +116,29 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+
+/// RDNA4 plan 20 (STRATA_GDN_H16): the decode windows and their commit keep the GDN state matrices (ssm_state_size *
+/// ssm_v_heads * ssm_state_size per layer) in FP16; the arithmetic stays FP32 in registers, a store rounds to nearest even
+/// (clamped to FP16's range).  The conv histories stay FP32 in the session's state.  HIP only (false elsewhere, and with
+/// STRATA_GDN_SPLIT, whose kernels hold an FP32 state).
+bool gdn_h16_supported();
+/// gdn_step_norm_multi on an FP16 state (the default path: the per-head kernel, or the state-only commit kernel)
+void gdn_step_norm_multi_h16(uint16_t* state16, const float* h, int conv_channels, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                             const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// gdn_commit_layers with the matrices in FP16 (layer i at state16 + i * state16_stride) and the conv histories in FP32
+/// (layer i at conv + i * conv_stride)
+bool gdn_commit_layers_h16(uint16_t* state16, int64_t state16_stride, float* conv, int64_t conv_stride, const float* qkv,
+                           int64_t qkv_stride, const float* h, int64_t h_stride, const float* gate, const float* beta,
+                           int64_t gb_stride, int conv_channels, int h_k, int h_v, int n_max, int n_layers,
+                           const int32_t* n_keep, void* stream);
+/// The FP16 copy from the FP32 matrices and back (`mat` values a layer, `layers` layers), and (STRATA_GDN_H16=check)
+/// NaN written over the FP32 matrices while the FP16 copy leads, so a reader that missed its sync fails loudly
+void gdn_state_to_h16(uint16_t* dst, int64_t dst_stride, const float* src, int64_t src_stride, int64_t mat, int layers,
+                      void* stream);
+void gdn_state_from_h16(float* dst, int64_t dst_stride, const uint16_t* src, int64_t src_stride, int64_t mat, int layers,
+                        void* stream);
+void gdn_state_poison(float* dst, int64_t stride, int64_t mat, int layers, void* stream);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be

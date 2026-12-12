@@ -100,6 +100,10 @@ struct WeightRef {
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
+    /// RDNA4 plan 14 (STRATA_HC4): non-zero when `hc_q8` holds the 4-bit hc layout of fused_gr.hpp (`hc4_bytes`) instead of
+    /// Q8_0: 1 = int4 codes, 2 = the IQ4_NL grid; 3 = (plan 15, STRATA_HC_Q8S) the same Q8_0 values in the split layout
+    /// (kHcQ8Split: the codes, then the fp16 scales; Q8_0's size)
+    int hc4 = 0;
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

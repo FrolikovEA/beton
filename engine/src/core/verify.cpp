@@ -282,22 +282,10 @@ inline bool g_qfuse_hc() {
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 inline cudaError_t prio_capture_deps(cudaStream_t s, cudaStreamCaptureStatus* st, const cudaGraphNode_t** deps, size_t* n) {
-#if CUDART_VERSION >= 13000
-    return cudaStreamGetCaptureInfo(s, st, nullptr, nullptr, deps, nullptr, n);
-#elif CUDART_VERSION >= 12030
-    return cudaStreamGetCaptureInfo_v3(s, st, nullptr, nullptr, deps, nullptr, n);
-#else
     return cudaStreamGetCaptureInfo_v2(s, st, nullptr, nullptr, deps, n);
-#endif
 }
 inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, size_t* n) {
-#if CUDART_VERSION >= 13000
-    return cudaGraphNodeGetDependencies(node, deps, nullptr, n);
-#elif CUDART_VERSION >= 12030
-    return cudaGraphNodeGetDependencies_v2(node, deps, nullptr, n);
-#else
     return cudaGraphNodeGetDependencies(node, deps, n);
-#endif
 }
 #endif
 // fork 34a35db + b063c13 (Eddoursul), STRATA_SIDE_MIXER=1 / =2: the mixer's work that reads only the layer's input on
@@ -621,6 +609,112 @@ bool mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
+#if defined(STRATA_HAVE_DFLASH2)
+// RDNA4 plan 19, STRATA_COMMIT_TIMING=2 (measurement only): GPU-clock stamps inside the commit graph - the event pair of
+// =1 does not time graphs reliably on HIP under Windows.  Slot 0 is the graph's first node, slot i the end of stage i;
+// slots kSlots.. hold the one-off bandwidth probe of the GDN state.
+struct CommitClock {
+    static constexpr int kSlots = 8;
+    bool on = false, pending = false, probed = false;
+    uint64_t* h = nullptr;
+    uint64_t* m = nullptr;
+    const char* names[kSlots] = {};
+    int n = 0;
+    double khz = 0, total = 0, sum[kSlots] = {};
+    int64_t rounds = 0, unread = 0;
+};
+
+CommitClock& commit_clock() {
+    static CommitClock c = [] {
+        CommitClock x;
+        const char* v = std::getenv("STRATA_COMMIT_TIMING");
+        x.on = v != nullptr && v[0] == '2';
+        if (x.on) {
+            x.khz = strata::kernels::df2_gpu_stamp_khz();
+            if (x.khz <= 0 || !mapped(2 * CommitClock::kSlots * 8, (void**) &x.h, (void**) &x.m)) x.on = false;
+        }
+        return x;
+    }();
+    return c;
+}
+
+// RDNA4 plan 19, STRATA_EXP_GDN_TOUCH (experiment only, results unchanged): a GDN layer's state read and stored back
+// unchanged inside the window - 1: right before that layer's step; 2: in the previous layer, before its wait for the PCIe
+// share and the CPU rows (where a commit moved into the window would run)
+int exp_touch_mode() {
+    static const int v = [] { const char* e = std::getenv("STRATA_EXP_GDN_TOUCH"); return e ? std::atoi(e) : 0; }();
+    return v;
+}
+
+// RDNA4 plan 20, STRATA_EXP_GDN_ROUND=fp16|bf16 (quality experiment only): at the start of every window the GDN state
+// matrices are rounded in place to a 16-bit store's precision, so the window and the commit after it read exactly what a
+// 16-bit state would hold (the state is still kept in FP32; one rounding per window, as a 16-bit commit would make)
+int exp_gdn_round() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_EXP_GDN_ROUND");
+        if (e == nullptr) return 0;
+        if (std::strcmp(e, "fp16") == 0 || std::strcmp(e, "1") == 0) return 1;
+        if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "2") == 0) return 2;
+        if (std::strcmp(e, "fp16s") == 0 || std::strcmp(e, "3") == 0) return 3;   // FP16 of the state * 256
+        if (std::strcmp(e, "m16") == 0 || std::strcmp(e, "4") == 0) return 4;     // calibration: FP32 with a 16-bit mantissa
+        return 0;
+    }();
+    return v;
+}
+
+// RDNA4 plan 20, STRATA_GDN_STATE_STATS=1 (measurement only): every 50th commit, the state matrices' magnitudes by power of
+// two, against FP16's range (normal from 2^-14, the largest 65504, subnormal down to 2^-24)
+struct GdnStats {
+    bool on = false;
+    unsigned* dev = nullptr;
+    double hist[66] = {};
+    float maxv = 0;
+    int64_t samples = 0, commits = 0;
+};
+
+GdnStats& gdn_stats() {
+    static GdnStats s = [] {
+        GdnStats x;
+        const char* e = std::getenv("STRATA_GDN_STATE_STATS");
+        x.on = e != nullptr && e[0] == '1';
+        if (x.on && cudaMalloc((void**) &x.dev, 66 * sizeof(unsigned)) != cudaSuccess) { x.on = false; (void) cudaGetLastError(); }
+        return x;
+    }();
+    return s;
+}
+
+void gdn_stats_report(const GdnStats& s) {
+    if (!s.on || s.samples == 0) return;
+    double nz = 0, below = 0, sub = 0, normal = 0, over = 0;
+    for (int b = 1; b < 64; ++b) {
+        const int e = b - 41;
+        nz += s.hist[b];
+        if (e < -24) below += s.hist[b];
+        else if (e < -14) sub += s.hist[b];
+        else if (e < 16) normal += s.hist[b];
+        else over += s.hist[b];
+    }
+    const double all = nz + s.hist[0];
+    if (nz <= 0) return;
+    std::fprintf(stderr, "strata verify: GDN state magnitudes over %lld samples: max |x| %.5g; of the nonzero values %.4f%% below "
+                         "2^-24 (FP16 zero), %.4f%% in FP16's subnormals, %.4f%% FP16 normal, %.6f%% past FP16's range; zeros %.3f%% of "
+                         "all, non-finite %.0f; floor(log2|x|): share%%",
+                 (long long) s.samples, (double) s.maxv, 100 * below / nz, 100 * sub / nz, 100 * normal / nz, 100 * over / nz,
+                 100 * s.hist[0] / all, s.hist[65]);
+    for (int b = 1; b < 64; ++b)
+        if (s.hist[b] / nz >= 0.0005) std::fprintf(stderr, " %d:%.2f", b - 41, 100 * s.hist[b] / nz);
+    std::fputc('\n', stderr);
+}
+
+void commit_clock_report(const CommitClock& c) {
+    if (!c.on || c.rounds == 0) return;
+    std::fprintf(stderr, "strata verify: commit graph by the GPU clock %.3f ms on average over %lld commits (%lld unread); stages:",
+                 c.total / (double) c.rounds, (long long) c.rounds, (long long) c.unread);
+    for (int i = 1; i < c.n; ++i) std::fprintf(stderr, " %s %.3f", c.names[i], c.sum[i] / (double) c.rounds);
+    std::fputc('\n', stderr);
+}
+#endif
+
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
 
 const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) {
@@ -823,6 +917,13 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+#if defined(STRATA_HAVE_DFLASH2)
+    if (commit_clock().on) {
+        commit_clock_report(commit_clock());
+        strata::kernels::df2_set_commit_stamps(nullptr, 0);
+    }
+    gdn_stats_report(gdn_stats());
+#endif
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -1837,7 +1938,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const WeightRef& w = kv.second;
             const void* p = nullptr;
             uint64_t b = 0;
-            if (w.hc_q8 != nullptr) { p = w.hc_q8; b = (uint64_t) w.elements / 32 * 34; }
+            if (w.hc_q8 != nullptr) {
+                p = w.hc_q8;
+                b = w.hc4 != 0 && w.hc4 != strata::kernels::kHcQ8Split ? (uint64_t) strata::kernels::hc4_bytes((int64_t) w.elements)
+                                                                         : (uint64_t) w.elements / 32 * 34;
+            }
             else if (w.native_data != nullptr) { p = w.native_data; b = w.native_bytes; }
             else if (w.data != nullptr && w.resident) { p = w.data; b = w.bytes; }
             if (p == nullptr || b == 0) continue;
@@ -2170,6 +2275,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
                 a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
                 a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
+                a.hc4 = wd[half]->hc4; a.hc4_up = wu[half]->hc4;   // RDNA4 plan 14 (STRATA_HC4): each matrix's format
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
@@ -2532,6 +2638,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 {
                     ss.flush_gdn_deferred_layer(gi, cs);
+#if defined(STRATA_HAVE_DFLASH2)
+                    // RDNA4 plan 19, STRATA_EXP_GDN_TOUCH=1 (experiment only, results unchanged): the layer's state read and
+                    // stored back unchanged right before its step - the VRAM traffic a window that also commits would add
+                    if (exp_touch_mode() == 1) strata::kernels::df2_bw_touch(state, (size_t) gdn_floats * 4, cs);
+#endif
+#if !defined(STRATA_GPU_METAL)
+                    if (h16_on_ && !tree_rec_)   // RDNA4 plan 20: the FP16 copy of the matrices (the conv history stays FP32)
+                        strata::kernels::gdn_step_norm_multi_h16(ss.gdn_h16_layer(gi), hb, (int) C, gate, beta, z_,
+                                                                 (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, te,
+                                                                 self_commit ? one_ : nullptr, cs, tb,
+                                                                 g_qfuse() ? (void*) xq_ : nullptr);
+                    else
+#endif
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 }
@@ -3717,6 +3836,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_WITH_LOOP)
+            if (exp_touch_mode() == 2 && grp == 0) {   // the next GDN layer's state, before this layer's waits (see exp_touch_mode)
+                int64_t ln = l + 1;
+                while (ln < le_ && is_qsa_layer(g, ln)) ++ln;
+                if (ln < le_ && gdn_idx[(size_t) ln] >= 0) {
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        std::fprintf(stderr, "strata verify: STRATA_EXP_GDN_TOUCH=2: the next GDN layer's state is rewritten before "
+                                             "each layer's wait for its PCIe share and CPU rows\n");
+                    }
+                    float* st_next = ss.gdn_state + (size_t) (gdn_idx[(size_t) ln] - ss.gdn_ord0) * gdn_floats;
+                    strata::kernels::df2_bw_touch(st_next, (size_t) gdn_floats * 4, cs);
+                }
+            }
+#endif
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
 #ifdef STRATA_WITH_LOOP
@@ -4209,7 +4344,58 @@ void Verifier::refresh_ar() {
     }
 }
 
+// RDNA4 plan 20, STRATA_GDN_H16 (on by default on HIP; =0 off; =check: also NaN over the FP32 matrices while the FP16 copy leads, so a reader that
+// skipped SessionState::gdn_sync_fp32 fails loudly): the chain windows read, and their commit writes, the GDN state
+// matrices in FP16 - half the VRAM traffic of the two largest reads of the state.  The teacher-forced quality yardstick
+// moves no more than a 16-bit-mantissa rounding of the FP32 state does (top-1 95.9%, KL 0.015 against FP32 for both).
+// One stage, no peer card, no megakernel, the batched commit; tree and batch windows sync the FP32 state first.
+void Verifier::decide_h16() {
+    if (h16_decided_) return;
+    h16_decided_ = true;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_WITH_LOOP)
+    return;
+#else
+    // default on (series 29/30: 78.7 -> 80.7 tok/s, the quality yardstick at its floor); STRATA_GDN_H16=0 is the FP32 state
+    const char* e = std::getenv("STRATA_GDN_H16");
+    if (e != nullptr && (e[0] == '\0' || e[0] == '0')) return;
+    const bool asked = e != nullptr;
+    const bool poison = asked && std::strcmp(e, "check") == 0;
+    const ModelGeometry& g = *g_;
+    const char* cb = std::getenv("STRATA_COMMIT_BATCH");
+    std::string why;
+    if (!strata::kernels::gdn_h16_supported()) why = "not in this build, or STRATA_GDN_SPLIT";
+    else if (next_ != nullptr || lb_ != 0 || (le_ >= 0 && le_ != g.n_layers)) why = "the model is split into stages";
+    else if (peer_ != nullptr) why = "a peer card";
+    else if (g_megakernel()) why = "STRATA_MEGAKERNEL";
+    else if (cb != nullptr && cb[0] == '0') why = "STRATA_COMMIT_BATCH=0";
+    else if (ss_ == nullptr || ss_->gdn_alloc <= 0 || ss_->gdn_state == nullptr) why = "no GDN layers";
+    else {
+        const OnDevice on_device(device_);
+        std::string ierr;
+        if (!ss_->init_gdn_h16(g, device_, poison, ierr)) why = ierr;
+    }
+    if (!why.empty()) {
+        if (asked) std::fprintf(stderr, "strata verify: STRATA_GDN_H16: off (%s)\n", why.c_str());
+        return;
+    }
+    h16_on_ = true;
+    std::fprintf(stderr, "strata verify: STRATA_GDN_H16: the chain windows and their commit keep the GDN state matrices in FP16 "
+                         "(%lld layers, %.1f MiB)%s\n", (long long) ss_->gdn_alloc,
+                 (double) ss_->gdn_alloc * (double) ss_->gdn_h16->mat * 2.0 / 1048576.0,
+                 poison ? "; check: NaN over the FP32 matrices while the copy leads" : "");
+#endif
+}
+
+void Verifier::h16_prepare(bool chain) {
+    if (!h16_on_ || ss_ == nullptr) return;
+    if (chain) ss_->gdn_use_h16(cs_);
+    else ss_->gdn_sync_fp32();
+    for (SessionState* x : slots_)
+        if (x != nullptr && x != ss_) x->gdn_sync_fp32();
+}
+
 bool Verifier::capture(int T, std::string& err) {
+    decide_h16();
     const auto cap_t0 = std::chrono::steady_clock::now();
     const bool is_tree = active_tree_ != nullptr;
     cudaGraphExec_t& exec_t = is_tree
@@ -4238,6 +4424,21 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     tree_rec_ = is_tree;
+#if defined(STRATA_HAVE_DFLASH2)
+    if (exp_gdn_round() != 0 && ss_ != nullptr && ss_->gdn_state != nullptr && ss_->gdn_alloc > 0) {   // see exp_gdn_round
+        const ModelGeometry& gg = *g_;
+        const int64_t mat = gg.ssm_state_size * gg.ssm_v_heads * gg.ssm_state_size;
+        const int64_t stride = mat + gg.ssm_conv_channels * (gg.ssm_d_conv - 1);
+        strata::kernels::df2_round16(ss_->gdn_state, (int) ss_->gdn_alloc, stride, mat, exp_gdn_round(), cs_);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata verify: STRATA_EXP_GDN_ROUND: every window starts from the GDN state rounded to %s "
+                                 "(%lld layers)\n", exp_gdn_round() == 1 ? "FP16" : exp_gdn_round() == 2 ? "BF16" : exp_gdn_round() == 3 ? "FP16 x 256" : "a 16-bit mantissa",
+                         (long long) ss_->gdn_alloc);
+        }
+    }
+#endif
     const bool ok = record_window(T, cs_, rerr);
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
@@ -4304,10 +4505,6 @@ bool Verifier::capture(int T, std::string& err) {
             if (ty == cudaGraphNodeTypeKernel) {
                 cudaKernelNodeParams kp{};
                 if (cudaGraphKernelNodeGetParams(nd, &kp) == cudaSuccess) {
-#if CUDART_VERSION >= 12030   // cudaFuncGetName arrived in CUDA 12.3
-                    const char* fn = nullptr;
-                    if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn) name = fn;
-#endif
                 }
             } else if (ty == cudaGraphNodeTypeMemcpy) name = "memcpy";
             else if (ty == cudaGraphNodeTypeMemset) name = "memset";
@@ -4319,33 +4516,6 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
         for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, " %d x %.60s;", v[i].first, v[i].second.c_str());
         std::fprintf(stderr, "\n");
-#if CUDART_VERSION >= 12030   // the programmatic (PDL) edges: CUDA allows them only from a kernel node to a kernel node
-        size_t ne = 0;
-#if CUDART_VERSION >= 13000
-        cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &ne);
-#else
-        cudaGraphGetEdges_v2(graph, nullptr, nullptr, nullptr, &ne);
-#endif
-        std::vector<cudaGraphNode_t> from(ne), to(ne);
-        std::vector<cudaGraphEdgeData> ed(ne);
-#if CUDART_VERSION >= 13000
-        const cudaError_t ge = cudaGraphGetEdges(graph, from.data(), to.data(), ed.data(), &ne);
-#else
-        const cudaError_t ge = cudaGraphGetEdges_v2(graph, from.data(), to.data(), ed.data(), &ne);
-#endif
-        size_t prog = 0, bad = 0;
-        for (size_t i = 0; ge == cudaSuccess && i < ne; ++i) {
-            if (ed[i].type != cudaGraphDependencyTypeProgrammatic) continue;
-            ++prog;
-            cudaGraphNodeType ta, tb2;
-            if (cudaGraphNodeGetType(from[i], &ta) != cudaSuccess || cudaGraphNodeGetType(to[i], &tb2) != cudaSuccess ||
-                ta != cudaGraphNodeTypeKernel || tb2 != cudaGraphNodeTypeKernel)
-                ++bad;
-        }
-        if (ge != cudaSuccess) cudaGetLastError();
-        std::fprintf(stderr, "strata verify: %zu edges, %zu programmatic (PDL), %zu of them not kernel to kernel%s\n", ne,
-                     prog, bad, ge != cudaSuccess ? " (the edge query failed)" : "");
-#endif
     }
 #endif
     unsigned long long iflags = 0;
@@ -4387,6 +4557,7 @@ bool Verifier::capture(int T, std::string& err) {
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
+    decide_h16();
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -4396,14 +4567,32 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+#if defined(STRATA_HAVE_DFLASH2)
+    // STRATA_COMMIT_TIMING=2: a GPU-clock stamp before the graph's work and after each stage (the first call allocates the
+    // mapped stamps: here, before the capture, which does not allow it)
+    CommitClock& cclk = commit_clock();
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
     }
     bool ok = true;
+#if defined(STRATA_HAVE_DFLASH2)
+    if (cclk.on) cclk.n = 0;
+    const auto cstamp = [&](const char* name) {
+        if (!cclk.on || cclk.n >= CommitClock::kSlots) return;
+        cclk.names[cclk.n] = name;
+        strata::kernels::df2_gpu_stamp(cclk.m + cclk.n, cs_);
+        ++cclk.n;
+    };
+#else
+    const auto cstamp = [](const char*) {};
+#endif
     try {
+        cstamp("start");
         ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
+        cstamp("ids");
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -4432,6 +4621,18 @@ bool Verifier::capture_commit(std::string& err) {
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
             if (!norms_ok) ok = false;
+#if !defined(STRATA_GPU_METAL)
+            else if (n_gdn > 0 && h16_on_) {   // RDNA4 plan 20: the matrices in the FP16 copy, the conv histories in FP32
+                gdn_batched = strata::kernels::gdn_commit_layers_h16(
+                    ss.gdn_h16_layer(gdn_index), (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats +
+                        (size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                    (int64_t) gdn_floats, qkv_L_ + (size_t) gdn_index * MT * C, MT * C, h_L_ + (size_t) gdn_index * MT * C,
+                    MT * C, gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C,
+                    (int) g.ssm_k_heads, (int) HV, (int) MT, (int) n_gdn, commit_, cs_);
+                if (!gdn_batched) { err = "verify commit: STRATA_GDN_H16: the batched FP16 commit refused"; ok = false; }
+            }
+#endif
             else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
@@ -4440,6 +4641,7 @@ bool Verifier::capture_commit(std::string& err) {
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_);
         }
+        cstamp("gdn");
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
 #ifdef STRATA_WITH_LOOP
@@ -4471,6 +4673,7 @@ bool Verifier::capture_commit(std::string& err) {
                 qsa_batched = true;
             }
         }
+        cstamp("qsa_indexer");
 #ifdef STRATA_WITH_LOOP
         const auto commit_plan = (cyclic() && !bypass_loaded_)
                                      ? cyc_owner_steps()
@@ -4555,7 +4758,9 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qsa_index;
             }
         }
+        cstamp("per_layer");
         if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        cstamp("ple");
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -4779,6 +4984,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    h16_prepare(true);   // RDNA4 plan 20: a chain window
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -5030,6 +5236,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
+        h16_prepare(active_tree_ == nullptr);   // RDNA4 plan 20: FP16 for a chain window, FP32 for a tree
         cudaGraphExec_t run_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5052,6 +5259,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
+        h16_prepare(active_tree_ == nullptr);   // RDNA4 plan 20: FP16 for a chain window, FP32 for a tree
         cudaGraphExec_t run_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5827,6 +6035,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
 }
 
 bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
+    h16_prepare(false);   // RDNA4 plan 20: tree and batch-slot paths read and write the FP32 GDN state
 #if defined(STRATA_GPU_METAL)
     (void) path; (void) n_keep;
     err = "verify: commit_tree is not supported on Metal";
@@ -5891,6 +6100,7 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
 }
 
 bool Verifier::commit(int n_keep, std::string& err) {
+    h16_prepare(true);   // RDNA4 plan 20: the chain commit writes the FP16 copy
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
@@ -5925,9 +6135,80 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        // STRATA_COMMIT_TIMING=2: the previous commit's stamps (its graph ran before the window whose results were read since)
+        CommitClock& cclk = commit_clock();
+        const bool cclk_on = cclk.on && cclk.n >= 2;
+        if (cclk_on) {
+            volatile uint64_t* hs = cclk.h;
+            if (cclk.pending) {
+                bool whole = true;
+                for (int i = 0; i < cclk.n; ++i)
+                    if (hs[i] == 0 || (i > 0 && hs[i] < hs[i - 1])) whole = false;
+                if (whole) {
+                    for (int i = 1; i < cclk.n; ++i) cclk.sum[i] += (double) (hs[i] - hs[i - 1]) / cclk.khz;
+                    cclk.total += (double) (hs[cclk.n - 1] - hs[0]) / cclk.khz;
+                    if (++cclk.rounds % 300 == 0) commit_clock_report(cclk);
+                } else {
+                    ++cclk.unread;
+                }
+                cclk.pending = false;
+            }
+            if (!cclk.probed) {   // once: the floor of this traffic, on the GDN state itself (rewritten unchanged)
+                cclk.probed = true;
+                const ModelGeometry& gg = *g_;
+                const uint64_t gdn_floats = (uint64_t) gg.ssm_state_size * gg.ssm_v_heads * gg.ssm_state_size +
+                                            (uint64_t) gg.ssm_conv_channels * (gg.ssm_d_conv - 1);
+                const size_t bytes = (size_t) ss_->gdn_alloc * gdn_floats * 4;
+                volatile uint64_t* ps = cclk.h + CommitClock::kSlots;
+                double tw = 1e30, tr = 1e30;
+                if (cudaStreamSynchronize(cs_) == cudaSuccess && bytes > 0)
+                    for (int rep = 0; rep < 5; ++rep) {
+                        ps[0] = ps[1] = ps[2] = 0;
+                        strata::kernels::df2_bw_probe(ss_->gdn_state, bytes, (unsigned*) (cclk.m + CommitClock::kSlots + 4),
+                                                      cclk.m + CommitClock::kSlots, cs_);
+                        if (cudaStreamSynchronize(cs_) != cudaSuccess) break;
+                        if (ps[1] > ps[0] && ps[2] > ps[1]) {
+                            tw = std::min(tw, (double) (ps[1] - ps[0]) / cclk.khz);
+                            tr = std::min(tr, (double) (ps[2] - ps[1]) / cclk.khz);
+                        }
+                    }
+                if (tw < 1e30)
+                    std::fprintf(stderr, "strata verify: the GDN state: %lld layers x %.2f MiB = %.1f MiB; by the GPU clock, best of 5: "
+                                         "read and rewrite in place %.3f ms (%.0f GB/s), read only %.3f ms (%.0f GB/s)\n",
+                                 (long long) ss_->gdn_alloc, (double) gdn_floats * 4 / 1048576.0, (double) bytes / 1048576.0, tw,
+                                 2.0 * (double) bytes / (tw * 1e6), tr, (double) bytes / (tr * 1e6));
+            }
+            for (int i = 0; i < cclk.n; ++i) hs[i] = 0;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata::kernels::df2_set_commit_stamps(cclk.h, cclk.n);
+        }
+        GdnStats& gst = gdn_stats();
+        if (gst.on && ss_->gdn_state != nullptr && ss_->gdn_alloc > 0 && gst.commits++ % 50 == 0) {   // see gdn_stats
+            const ModelGeometry& gg = *g_;
+            const int64_t mat = gg.ssm_state_size * gg.ssm_v_heads * gg.ssm_state_size;
+            const int64_t stride = mat + gg.ssm_conv_channels * (gg.ssm_d_conv - 1);
+            unsigned h[66] = {};
+            if (cudaMemsetAsync(gst.dev, 0, sizeof h, cs_) == cudaSuccess) {
+                strata::kernels::df2_state_stats(ss_->gdn_state, (int) ss_->gdn_alloc, stride, mat, gst.dev, cs_);
+                if (cudaMemcpyAsync(h, gst.dev, sizeof h, cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+                    cudaStreamSynchronize(cs_) == cudaSuccess) {
+                    for (int i = 0; i < 64; ++i) gst.hist[i] += h[i];
+                    gst.hist[65] += h[65];
+                    float mx = 0;
+                    std::memcpy(&mx, &h[64], 4);
+                    gst.maxv = std::max(gst.maxv, mx);
+                    if (++gst.samples % 20 == 0) gdn_stats_report(gst);
+                }
+            }
+        }
+#endif
         if (ct.on) cudaEventRecord(ct.b, cs_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (cclk_on && le == cudaSuccess) cclk.pending = true;
+#endif
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
@@ -6397,6 +6678,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
+    h16_prepare(false);   // RDNA4 plan 20: tree and batch-slot paths read and write the FP32 GDN state
     const OnDevice on_device(device_);
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
@@ -6420,6 +6702,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
+    h16_prepare(false);   // RDNA4 plan 20: tree and batch-slot paths read and write the FP32 GDN state
     const OnDevice on_device(device_);
     const auto it = dcommit_bm_.find(bkey(rows, S, hbase));
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
@@ -6807,6 +7090,7 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+    h16_prepare(false);   // RDNA4 plan 20: tree and batch-slot paths read and write the FP32 GDN state
 #if defined(STRATA_GPU_METAL)
     // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
@@ -6972,6 +7256,7 @@ bool Verifier::commit_slots(std::string& err) {
 }
 
 bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
+    h16_prepare(false);   // RDNA4 plan 20: tree and batch-slot paths read and write the FP32 GDN state
 #if defined(STRATA_GPU_METAL)
     (void) keep;   // (greedy one-row windows, committed by window_run_slots)
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
@@ -7195,6 +7480,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 }
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+    h16_prepare(false);   // RDNA4 plan 20: tree and batch-slot paths read and write the FP32 GDN state
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }

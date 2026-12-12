@@ -27,13 +27,7 @@ __device__ __forceinline__ float q8_1_finite(const float v) {
 /// this header divides the way the fast-math one does; every other one, and every HIP build, keeps `a / b` (so nothing
 /// that compiled before this changes).
 __device__ __forceinline__ float q81_div(const float a, const float b) {
-#if defined(STRATA_Q81_FASTMATH_DIV) && defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    float r;
-    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-    return r;
-#else
     return a / b;
-#endif
 }
 
 /// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.

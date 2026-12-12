@@ -104,10 +104,6 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         const int pair = tid;
         float a = (scale * x_tid) * gamma[pair];
         float b = (scale * x_hi) * gamma[pair + half_rot];
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("mov.f32 %0, %1;" : "=f"(a) : "f"(a));
-        asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
-#endif
         float c, s;
         if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
             const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
@@ -115,10 +111,6 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         }
         float bs = b * s;
         float bc = b * c;
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
-        asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
-#endif
         out_row[pair] = fmaf(a, c, -bs);
 #if defined(__HIP_DEVICE_COMPILE__)
         // HIP contracts apply's `a * s + b * c` as fma(b, c, a * s); match it (rope_parity check 6)
@@ -181,12 +173,8 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
     static const bool on = [] {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
-#if defined(__HIPCC__)
         const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
         return v != nullptr && v[0] != '\0' && v[0] != '0';
-#else
-        return true;
-#endif
     }();
     return on && (head_dim == 128 || head_dim == 256) && n_rot == 64;
 }

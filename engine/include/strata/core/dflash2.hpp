@@ -171,6 +171,7 @@ public:
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
+    double ms_t_launch = 0, ms_t_visible = 0, ms_t_synced = 0, ms_t_marker = 0;   // STRATA_DF2_TIMING=1/2: launch-relative host stamps (RDNA4 plan 17, 18)
     int64_t rounds = 0;
 
 private:
@@ -228,7 +229,7 @@ private:
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
     void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
-    bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
+    bool ring_bf16_ = false;        ///< 16-bit KV ring (halves KV ring VRAM & bandwidth): CUDA sm_80+ BF16, bit-exact with TC attention; HIP FP16, bit-exact with the WMMA attention
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
@@ -271,6 +272,8 @@ private:
     uint64_t stash_budget_ = 256ull << 20;
     int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [kRows][N_] ...
     float* h_logd_ = nullptr;       ///< ... and scales [kRows][N_ / 32], filled by the update's graph
+    void* m_logq_ = nullptr;        ///< the device aliases of h_logq_ / h_logd_ when they are mapped (df2_copy_to_mapped2 writes them; RDNA4 plan 18)
+    void* m_logd_ = nullptr;
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
     int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
@@ -291,6 +294,22 @@ private:
     int64_t* tag_ = nullptr;        ///< per ring slot: (epoch << 32 | position) of the row it holds, -1 none
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
+    bool timing_probe_ = false;   ///< STRATA_DF2_TIMING=2
+    uint64_t* h_stamp_ = nullptr;   ///< STRATA_DF2_TIMING: mapped, the GPU clock at the graph's first [0] and last [1] node
+    uint64_t* m_stamp_ = nullptr;
+    double stamp_khz_ = 0;
+    double ms_t_span = 0;
+    int64_t n_span = 0;
+    // RDNA4 plan 19 (STRATA_COMMIT_TIMING=2 with STRATA_DF2_TIMING=1): the window's commit graph against this round's graph,
+    // by the same GPU clock - its start and end from the round's first node, and how long the two ran together
+    double ms_c_start = 0, ms_c_end = 0, ms_c_overlap = 0;
+    int64_t n_c = 0, n_c_none = 0;
+    static constexpr int kStampSlots = 256;
+    bool stage_stamps_ = false;     ///< STRATA_DF2_TIMING=3: a stamp after every stage inside the graphs
+    int capturing_ = -1;            ///< the graph index capture() is recording, else -1
+    int launch_g_ = 0;              ///< the graph index draft_launch ran
+    std::vector<std::string> stage_names_[kRows + 1];
+    std::vector<std::pair<std::string, double>> stage_tot_;
     bool launched_ = false;         ///< draft_launch ran, draft_finish has not
     int launch_n_ = 0;
     int64_t launch_pos0_ = 0;

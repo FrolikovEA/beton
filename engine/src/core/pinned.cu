@@ -1258,6 +1258,18 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     uint64_t total = 0;
     int refused = 0;
     bool capped = false;
+    // Windows: a refusal right after another engine process exited is often only the driver still unlocking that process's
+    // pinned pages (AMD_RDNA4_PLAN.md section 13.4: 2 of ~40 back-to-back serve starts on an RX 9060 XT + 64 GB pinned 12.5 /
+    // 5.8 GiB of 23.6 and decoded ~15% slower).  Wait and try the same range again, up to STRATA_PIN_RETRY_MS (default 6000 ms
+    // in 250 ms steps; 0 = give up at once as before) in all.
+    int retry_ms_left = 0, retried_ms = 0;
+#ifdef _WIN32
+    {
+        const char* rv = std::getenv("STRATA_PIN_RETRY_MS");
+        retry_ms_left = rv != nullptr ? std::atoi(rv) : 6000;
+        if (retry_ms_left < 0) retry_ms_left = 0;
+    }
+#endif
     const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
     for (const auto& rg : ranges) {
         if (none) break;
@@ -1276,7 +1288,16 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         if (it != done.end() && it->first < b) b = it->first;
         if (a >= b) continue;
         if (cap > 0 && total + (b - a) > cap) { capped = true; break; }
-        if (register_range(*this, (uint8_t*) base + a, b - a) != cudaSuccess) {
+        cudaError_t reg = register_range(*this, (uint8_t*) base + a, b - a);
+        while (reg != cudaSuccess && retry_ms_left > 0) {
+            (void) cudaGetLastError();
+            const int step = retry_ms_left < 250 ? retry_ms_left : 250;
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            retry_ms_left -= step;
+            retried_ms += step;
+            reg = register_range(*this, (uint8_t*) base + a, b - a);
+        }
+        if (reg != cudaSuccess) {
             (void) cudaGetLastError();
             refused = 1;
             break;
@@ -1297,6 +1318,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     if (cur < bytes) { locked_ranges.emplace_back(cur, bytes - cur); hole_bytes += bytes - cur; }
     note = "pin by need: " + std::to_string(pin_ranges.size()) + " ranges registered (" + std::to_string(total >> 20) +
            " MiB)" + (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
+           (retried_ms > 0 ? " (after waiting " + std::to_string(retried_ms) + " ms for the driver: STRATA_PIN_RETRY_MS)" : std::string()) +
            "; " + note;
     const char* env = std::getenv("STRATA_ARENA_LOCK");
     if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock

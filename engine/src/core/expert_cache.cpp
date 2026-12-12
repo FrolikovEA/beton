@@ -343,11 +343,7 @@ struct Vmm {
 template <class F> bool entry(const char* name, F& f) {
     void* p = nullptr;
     cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
     const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
     if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
         (void) cudaGetLastError();
         return false;

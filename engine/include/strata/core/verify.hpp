@@ -822,6 +822,13 @@ private:
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
+    // RDNA4 plan 20 (STRATA_GDN_H16=1|check): the chain windows and their commit read and write the GDN state matrices
+    // in FP16 (SessionState::gdn_h16); decided once, before the first graph is captured
+    bool h16_on_ = false, h16_decided_ = false;
+    void decide_h16();
+    // before a launch: a chain window (and its commit) leads with the FP16 copy; any other window (tree, batch slots)
+    // gets the FP32 state brought up to date first
+    void h16_prepare(bool chain);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

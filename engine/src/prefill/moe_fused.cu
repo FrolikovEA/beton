@@ -68,11 +68,7 @@ __host__ __device__ __forceinline__ int perm32(int k) { return 8 * (k & 3) + 4 *
 // where value k of a 32-value half-block is stored: perm32 for the CUDA kernel; on HIP the gfx11 WMMA kernel's order
 // (value 4b + t of a 16-value word at 4t + b: see expert_w11_kernel)
 __host__ __device__ __forceinline__ int act_pos(int k) {
-#if defined(__HIPCC__)
     return (k & 16) | ((k & 3) << 2) | ((k >> 2) & 3);
-#else
-    return perm32(k);
-#endif
 }
 
 struct Tables {
@@ -207,44 +203,6 @@ __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, 
 }
 
 // ---- the expert products
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src));
-}
-__device__ __forceinline__ void cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src));
-}
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-// d = A (16 x 32 s8, row) * B (32 x 8 s8, col), int32, from zero
-__device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
-}
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-// Turing (STRATA_PF_FUSED_SM75): no cp.async - the stages are filled by plain copies (the same bytes; the barriers
-// around them stay) - and no m16n8k32 with s8 operands: it is four m8n8k16, rows g / g + 8 by k 0-15 / 16-31 (the
-// m16n8k32 fragments: a[0] / a[1] rows g / g + 8 at k 4 tig.., a[2] / a[3] the same at k 16 + 4 tig.., b0 / b1 the
-// two k halves).  The int32 sums are exact in any order: the same d as the sm_80 instruction.
-__device__ __forceinline__ void cp16(void* dst, const void* src) { *(uint4*) dst = __ldg((const uint4*) src); }
-__device__ __forceinline__ void cp4(void* dst, const void* src) { *(uint32_t*) dst = __ldg((const uint32_t*) src); }
-__device__ __forceinline__ void cp_commit() {}
-template <int N> __device__ __forceinline__ void cp_wait() {}
-__device__ __forceinline__ void mma8_s8(int& c0, int& c1, uint32_t a, uint32_t b) {
-    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
-        : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
-}
-__device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    d[0] = d[1] = d[2] = d[3] = 0;
-    mma8_s8(d[0], d[1], a[0], b0);
-    mma8_s8(d[0], d[1], a[2], b1);
-    mma8_s8(d[2], d[3], a[1], b0);
-    mma8_s8(d[2], d[3], a[3], b1);
-}
-#endif
 
 // One work item = (tile of up to 64 routed rows of expert e, a block of 256 weight rows); a persistent grid walks
 // the batch's items (their count is on the device).  GU: gate/up rows of 128 features against the rows' tokens'
@@ -256,160 +214,6 @@ template <bool GU>
 __global__ void __launch_bounds__(THREADS, 1)
 expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
               uint8_t* __restrict__ out, float* __restrict__ dm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    constexpr int NKB = GU ? SC_GU : SC_D;            // 64-weight blocks along K
-    constexpr int NFB = (GU ? GU_ROWS : D_ROWS) / WROWS;   // weight-row blocks per tile
-    static_assert(GU_ROWS % WROWS == 0 && D_ROWS % WROWS == 0, "the Strata Q2 expert kernel: weight rows are whole work items of 256");
-    static_assert((SC_GU * 2) % 16 == 0, "the Strata Q2 expert kernel stages a row's gate/up scales in 16-byte copies (hidden width a multiple of 512)");
-    constexpr int NSC = GU ? SC_GU * 2 / 16 : SC_D * 2 / 4;   // scale copies per weight row (16 B for gate/up, 4 B for down)
-    constexpr int CODE_LD = GU ? ROW_GU : ROW_D;      // code bytes per weight row
-    constexpr size_t O_CODES = GU ? O_GU_CODES : O_D_CODES, O_SC = GU ? O_GU_SC : O_D_SC;
-    constexpr int ACT_LD = NKB * AB;                  // bytes per activation row: 3200 (a token), 800 (a row's H) for Flash-Next
-    constexpr unsigned M2 = 0x03030303u;
-    extern __shared__ __align__(16) uint8_t smem[];
-    const __half* wsc = (const __half*) smem;                     // [256][NKB] the work item's weight scales
-    uint8_t* stages = smem + WROWS * NKB * 2;                     // [STAGES] x {codes [256][16], act [64][AB]}
-    int* srow = (int*) (stages + STAGES * STAGE_BYTES);           // [64] the activation row of each tile row
-
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
-    const int wf = warp & 3, nb0 = 16 * (warp >> 2);
-    int ra[4], rb[4];                                             // the local weight rows of mma rows g and g + 8
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (GU) { ra[i] = 2 * (32 * wf + 8 * i + g); rb[i] = ra[i] + 1; }
-        else { ra[i] = 64 * wf + 16 * i + g; rb[i] = ra[i] + 8; }
-    }
-    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
-    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
-        const int2 tl = tb.tiles[t0 + w / NFB];
-        const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
-        const uint8_t* blob = b.blob[e - b.e0];
-        const int rbase = fb * WROWS;
-        __syncthreads();                                          // the previous item is done with the buffers
-        if (tid < kTileRows) {
-            const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
-            srow[tid] = GU ? src[r] : r;
-        }
-        for (int c = tid; c < WROWS * NSC; c += THREADS) {        // the scales: NSC x 16 B (GU) or NSC x 4 B a row (5 for Flash-Next)
-            const int r = c / NSC, q = c % NSC;
-            if (GU) cp16(smem + r * (SC_GU * 2) + q * 16, blob + O_SC + (size_t) (rbase + r) * (SC_GU * 2) + q * 16);
-            else cp4(smem + r * (SC_D * 2) + q * 4, blob + O_SC + (size_t) (rbase + r) * (SC_D * 2) + q * 4);
-        }
-        __syncthreads();                                          // srow
-        auto load = [&](int kb) {
-            uint8_t* st = stages + (kb % STAGES) * STAGE_BYTES;
-            if (tid < WROWS) cp16(st + tid * 16, blob + O_CODES + (size_t) (rbase + tid) * CODE_LD + kb * 16);
-            const int a = tid - (THREADS - kTileRows * 5);        // the last 320 threads: 64 rows x 5 x 16 B
-            if (a >= 0) {
-                const int r = a / 5, q = a % 5;
-                cp16(st + WROWS * 16 + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + kb * AB + q * 16);
-            }
-        };
-#pragma unroll
-        for (int s = 0; s < STAGES - 1; ++s) {
-            if (s < NKB) load(s);
-            cp_commit();
-        }
-        // a warp whose rows are all past the tile's end only takes part in the loads
-        const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
-        float acc[4][2][4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-#pragma unroll
-            for (int n = 0; n < 2; ++n)
-#pragma unroll
-                for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
-        for (int kb = 0; kb < NKB; ++kb) {
-            cp_wait<STAGES - 2>();
-            __syncthreads();
-            if (kb + STAGES - 1 < NKB) load(kb + STAGES - 1);
-            cp_commit();
-            if (!on0) continue;
-            const uint8_t* st = stages + (kb % STAGES) * STAGE_BYTES;
-            const uint8_t* sa = st + WROWS * 16;
-            uint2 bq[2][2];                                       // [n8 tile][half]: the B registers
-            float4 sc[2][2];                                      // [n8 tile][column 2 tig + c]: {d0, c0, d1, c1}
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                if (n == 1 && !on1) break;
-                const uint8_t* r = sa + (nb0 + 8 * n + g) * AB + 8 * tig;
-                bq[n][0] = *(const uint2*) r;
-                bq[n][1] = *(const uint2*) (r + 32);
-                sc[n][0] = *(const float4*) (sa + (nb0 + 8 * n + 2 * tig) * AB + 64);
-                sc[n][1] = *(const float4*) (sa + (nb0 + 8 * n + 2 * tig + 1) * AB + 64);
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint4 ca = *(const uint4*) (st + ra[i] * 16), cb = *(const uint4*) (st + rb[i] * 16);
-                const float da = __half2float(wsc[ra[i] * NKB + kb]), db = __half2float(wsc[rb[i] * NKB + kb]);
-                const int s = 2 * tig;
-                const uint32_t a0[4] = {(ca.x >> s) & M2, (cb.x >> s) & M2, (ca.y >> s) & M2, (cb.y >> s) & M2};
-                const uint32_t a1[4] = {(ca.z >> s) & M2, (cb.z >> s) & M2, (ca.w >> s) & M2, (cb.w >> s) & M2};
-#pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    if (n == 1 && !on1) break;
-                    int d0[4], d1[4];
-                    mma_s8(d0, a0, bq[n][0].x, bq[n][0].y);
-                    mma_s8(d1, a1, bq[n][1].x, bq[n][1].y);
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const float4 z = sc[n][q & 1];
-                        const float u0 = __int_as_float(MAGIC + d0[q]) + z.y, u1 = __int_as_float(MAGIC + d1[q]) + z.w;
-                        acc[i][n][q] = fmaf(q < 2 ? da : db, fmaf(z.z, u1, z.x * u0), acc[i][n][q]);
-                    }
-                }
-            }
-        }
-        if (!on0) continue;
-        if (GU) {
-            // SwiGLU of feature 32 wf + 8 i + g (lane g of m tile i), tile rows nb0 + 8 n + 2 tig + c; H to int8 per
-            // row over the warp's 32 features (= one 32-value half-block of the down product's K)
-            const int blk = 4 * fb + wf;
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                if (n == 1 && !on1) break;
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    float h[4], am = 0.0f;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const float gt = acc[i][n][c], up = acc[i][n][2 + c];
-                        h[i] = gt / (1.0f + __expf(-gt)) * up;
-                        am = fmaxf(am, fabsf(h[i]));
-                    }
-#pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                    int qv[4], sum = 0;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) { qv[i] = __float2int_rn(h[i] * inv); sum += qv[i]; }
-#pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-                    const int r = nb0 + 8 * n + 2 * tig + c;
-                    if (r < nrows) {
-                        uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
-                        const int hh = blk & 1;
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) o[32 * hh + perm32(8 * i + g)] = (uint8_t) (int8_t) qv[i];
-                        if (g == 0) *(float2*) (o + 64 + 8 * hh) = make_float2(am / 127.0f, -(MAGICF + (float) sum));
-                    }
-                }
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    if (n == 1 && !on1) break;
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const int r = nb0 + 8 * n + 2 * tig + (q & 1);
-                        if (r < nrows) dm[(size_t) (row0 + r) * kMoeEmbd + rbase + (q < 2 ? ra[i] : rb[i])] = acc[i][n][q];
-                    }
-                }
-        }
-    }
-#endif
 }
 
 #if defined(__HIPCC__)
@@ -657,7 +461,7 @@ const DevInfo& dev_info() {
     // gfx906 reports compute capability 9.0 through HIP, but the mma.sync bodies above are CUDA sm_80+ only and
     // empty in a hipcc build: never available here (the prompt path keeps its own expert GEMMs)
     return d;
-#elif defined(__HIPCC__)
+#else
     {   // gfx11 (RDNA3 / RDNA3.5) with this build's code for it: the WMMA kernels
         cudaDeviceProp prop;
         cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
@@ -674,30 +478,6 @@ const DevInfo& dev_info() {
         cudaGetLastError();
         return d;
     }
-#else
-    int major = 0, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
-    d.cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);   // STRATA_EMULATE_CC counts (tests)
-    // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
-    static const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
-    if (d.cc < 75 || (d.cc < 80 && !sm75)) { d.cc = d.cc < 80 ? 0 : d.cc; return d; }
-    // the device code of this card's arch must have the kernels (a build without an sm_75+ target has an empty body)
-    cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, expert_kernel<true>) != cudaSuccess || fa.ptxVersion < (d.cc >= 80 ? 80 : 75)) {
-        cudaGetLastError();
-        d.cc = 0;
-        return d;
-    }
-    ck(cudaFuncSetAttribute(expert_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(true)),
-       "smem gu");
-    ck(cudaFuncSetAttribute(expert_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(false)),
-       "smem down");
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_gu, expert_kernel<true>, THREADS, smem_bytes(true));
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_kernel<false>, THREADS, smem_bytes(false));
-    if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;                   // does not fit this card: the MMQ path
-    cudaGetLastError();
 #endif
     return d;
 }
@@ -712,11 +492,7 @@ bool available() { return dev_info().cc >= 75; }
 bool enabled() {
     static const bool env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
-#if defined(__HIPCC__)
         return v != nullptr && v[0] == '1';   // Aurora: the gfx11 WMMA kernels are opt-in (STRATA_PF_FUSED=1)
-#else
-        return v == nullptr || v[0] != '0';
-#endif
     }();
     return env && available() && strata::prefill::pf_fused_override().load(std::memory_order_relaxed) != 0;
 }
@@ -776,18 +552,10 @@ void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     // the most tiles the batch can have: every row in it, plus a partial tile per expert
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-#if defined(__HIPCC__)
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS / W_ROWS), (int64_t) d.sms * wgp_blocks(d.occ_gu));
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS / W_ROWS), (int64_t) d.sms * wgp_blocks(d.occ_d));
     expert_w11_kernel<true><<<g_gu, W_THREADS, 0, s>>>(b, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);
     expert_w11_kernel<false><<<g_d, W_THREADS, 0, s>>>(b, tb, (const uint8_t*) ha, src, nullptr, dm);
-#else
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS / WROWS), (int64_t) d.sms * d.occ_gu);
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS / WROWS), (int64_t) d.sms * d.occ_d);
-    expert_kernel<true><<<g_gu, THREADS, smem_bytes(true), s>>>(b, tb, (const uint8_t*) xa, src, (uint8_t*) ha,
-                                                                nullptr);
-    expert_kernel<false><<<g_d, THREADS, smem_bytes(false), s>>>(b, tb, (const uint8_t*) ha, src, nullptr, dm);
-#endif
     ck(cudaGetLastError(), "experts");
 }
 

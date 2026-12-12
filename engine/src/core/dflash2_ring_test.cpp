@@ -25,6 +25,12 @@
 
 using strata::core::Dflash2Drafter;
 
+#ifdef _WIN32
+// the MSVC CRT has no POSIX setenv / unsetenv
+static int setenv(const char* k, const char* v, int) { return _putenv_s(k, v); }
+static int unsetenv(const char* k) { return _putenv_s(k, ""); }
+#endif
+
 namespace {
 int g_fail = 0;
 void check(bool ok, const char* what) {

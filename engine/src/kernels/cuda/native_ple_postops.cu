@@ -284,12 +284,7 @@ __global__ void history_tree_snap_kernel(const float* __restrict__ history,
 
 struct PleSlotHistories { float* p[kWindowMaxT]; int group[kWindowMaxT]; };
 
-#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60) && defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
-#define STRATA_PLE_GRID_CONSTANT const __grid_constant__
-#else
 #define STRATA_PLE_GRID_CONSTANT const
-#endif
 
 // One thread owns one channel of a slot. Proposals of the same slot advance its history in row order;
 // different slots and channels are independent. This also avoids a device-side pointer-array upload.
