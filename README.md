@@ -6,7 +6,7 @@
 
 <p align="center">English · <a href="README.ru.md">Русский</a></p>
 
-beton is a fork of [Strata](https://github.com/niko1221/strata) 0.1.78, tuned for one machine: AMD RDNA4 (RX 9060 XT, gfx1200) with a Zen 5 CPU. It runs [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), a mixture-of-experts model with 125B parameters (6B active per token) plus a 51B n-gram embedding.
+beton is a fork of [Strata](https://github.com/niko1221/strata) (release 0.2.29, engine 0.1.78), tuned for one machine: AMD RDNA4 (RX 9060 XT, gfx1200) with a Zen 5 CPU. It runs [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), a mixture-of-experts model with 125B parameters (6B active per token) plus a 51B n-gram embedding.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/beton/media/results-en-dark.svg">
@@ -21,7 +21,7 @@ beton is a fork of [Strata](https://github.com/niko1221/strata) 0.1.78, tuned fo
 | Generation | ≈68 tok/s (63–71) | **≈82 tok/s** | \* not a controlled A/B |
 | Prompt tokens served from cache, agent session | 49% | **81%** | a cache size setting, two different real sessions |
 
-\* The baseline is 9 answers of 512 tokens (2026-12-10). The beton figure is 9 answers of 1,024 tokens (2026-12-12). Both use the DFlash2 speculative drafter. The controlled steps are below.
+\* The baseline is 9 answers of 512 tokens (2026-12-10). The beton figure is 9 answers of 1,024 tokens (2026-12-12). Both use the DFlash2 speculative drafter. The baseline is also the downloaded release binary, while beton is built from source: with the three decode switches below turned off, the source build already did 72.8 tok/s. So not all of this gap comes from the changes listed here.
 
 Strata does the heavy lifting of fitting a model this size onto a 16 GB card: the unmodified baseline already ran it at ≈68 tok/s. The list below is what beton adds.
 
