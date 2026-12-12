@@ -4,7 +4,7 @@
 
 <p align="center"><b>Движок для запуска LLM на видеокартах AMD Radeon.</b></p>
 
-<p align="center">Пока измерено: модель на 125 миллиардов параметров на карте с 16 ГБ, ≈82 ток/с (RX 9060 XT, Windows 11).</p>
+<p align="center">Пока измерено: модель на 125 миллиардов параметров на карте AMD с 16 ГБ, ≈82 ток/с (RDNA4, Windows 11).</p>
 
 <p align="center"><a href="README.md">English</a> · Русский</p>
 
@@ -112,7 +112,7 @@ beton — форк [Strata](https://github.com/niko1221/strata) (релиз 0.2.
 
 Шаги составлены по коду, но с чистого клона повторно не проверялись.
 
-Собрать движок. Укажите архитектуру своей карты (`gfx1200` — это RX 9060 XT, единственная проверенная):
+Собрать движок. Укажите архитектуру своей карты (проверена только `gfx1200`, это цель RDNA4):
 
 ```powershell
 $env:STRATA_HIP_ARCHS = "gfx1200"; .\terminal\tools\hip\build_windows.bat
@@ -147,7 +147,7 @@ $env:STRATA_HIP_ARCHS = "gfx1200"; .\terminal\tools\hip\build_windows.bat
 - [Инженерный журнал](docs/beton/AMD_RDNA4_JOURNAL.ru.md): все эксперименты, включая отвергнутые, с цифрами.
 - [Бенчмарки](tools/rdna_bench/) плотных ядер и потолка видеопамяти.
 - [README исходного Strata](README.strata.md).
-- [Карточка на Hugging Face](https://huggingface.co/Frolikov/beton-Qwen3.8-Flash-Next-RX9060XT) (без весов).
+- [Карточка на Hugging Face](https://huggingface.co/Frolikov/beton-Qwen3.8-Flash-Next) (без весов).
 
 ## Благодарности и лицензии
 

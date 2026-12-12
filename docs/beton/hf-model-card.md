@@ -13,7 +13,7 @@ tags:
 
 # beton: an LLM inference engine for AMD GPUs
 
-**Measured so far: ≈82 tok/s with a 125B-parameter mixture-of-experts model (6B active per token) on a 16 GB card**, an RX 9060 XT under Windows 11.
+**Measured so far: ≈82 tok/s with a 125B-parameter mixture-of-experts model (6B active per token) on a 16 GB AMD card** (RDNA4) under Windows 11.
 
 beton is a fork of [Strata](https://github.com/niko1221/strata) (release 0.2.29, engine 0.1.78) for AMD GPUs only, built with ROCm/HIP. It has build targets for RDNA2, RDNA3/3.5 and RDNA4; only `gfx1200` (RDNA4) has been run and measured.
 
@@ -62,7 +62,7 @@ Source, measurements and the engineering journal: https://github.com/FrolikovEA/
 
 ## По-русски
 
-beton — движок для запуска LLM на видеокартах AMD, форк Strata. Пока измерено: модель на 125 млрд параметров на карте с 16 ГБ (RX 9060 XT) даёт около 82 ток/с. Весов здесь нет: используется неизменённое квантование ISTA-DASLab.
+beton — движок для запуска LLM на видеокартах AMD, форк Strata. Пока измерено: модель на 125 млрд параметров на карте AMD с 16 ГБ даёт около 82 ток/с. Весов здесь нет: используется неизменённое квантование ISTA-DASLab.
 
 ## Credits
 

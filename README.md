@@ -4,7 +4,7 @@
 
 <p align="center"><b>An LLM inference engine for AMD Radeon GPUs.</b></p>
 
-<p align="center">Measured so far: a 125B-parameter model on a 16 GB card at ≈82 tok/s (RX 9060 XT, Windows 11).</p>
+<p align="center">Measured so far: a 125B-parameter model on a 16 GB AMD card at ≈82 tok/s (RDNA4, Windows 11).</p>
 
 <p align="center">English · <a href="README.ru.md">Русский</a></p>
 
@@ -112,7 +112,7 @@ You need Windows 11, the AMD driver, Python 3.10+, Git, Visual Studio Build Tool
 
 These steps follow the code but have not been re-tested from a fresh clone.
 
-Build the engine. Set the architecture of your card (`gfx1200` is the RX 9060 XT, the only one tried):
+Build the engine. Set the architecture of your card (`gfx1200`, an RDNA4 target, is the only one tried):
 
 ```powershell
 $env:STRATA_HIP_ARCHS = "gfx1200"; .\terminal\tools\hip\build_windows.bat
@@ -147,7 +147,7 @@ It is plain Python standard library and a static page.
 - [Engineering journal](docs/beton/AMD_RDNA4_JOURNAL.ru.md) (Russian): every experiment, including the rejected ones, with numbers.
 - [Benchmark tools](tools/rdna_bench/) for the dense kernels and the VRAM ceiling.
 - [Upstream Strata README](README.strata.md).
-- [Model card on Hugging Face](https://huggingface.co/Frolikov/beton-Qwen3.8-Flash-Next-RX9060XT) (no weights).
+- [Model card on Hugging Face](https://huggingface.co/Frolikov/beton-Qwen3.8-Flash-Next) (no weights).
 
 ## Credits and licences
 
